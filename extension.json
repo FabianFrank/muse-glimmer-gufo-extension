@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "muse_glimmer",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.116",
+  "entry": "muse_glimmer_register",
+  "registration_target": "gufo_muse_glimmer",
+  "depends": [],
+  "platforms": ["linux"],
+  "providers": [
+    {
+      "id": "muse-glimmer",
+      "capability": "text_generation",
+      "keys": ["safetensors:muse_glimmer"],
+      "model_ids": ["Muse-Glimmer-1.5-30B-INT4"],
+      "target": "gufo_muse_glimmer",
+      "entry": "muse_glimmer_provider_register"
+    }
+  ],
+  "targets": {
+    "gufo_muse_glimmer":            {"requires": []},
+    "gufo_muse_glimmer_reference":  {"requires": ["testing"]},
+    "muse_glimmer_config_test":     {"requires": ["testing"], "role": "test"},
+    "muse_glimmer_weights_test":    {"requires": ["testing"], "role": "test"},
+    "muse_glimmer_reference_probe": {"requires": ["testing"], "role": "test"}
+  },
+  "licenses": ["LICENSE"]
+}

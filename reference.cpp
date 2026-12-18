@@ -1,0 +1,266 @@
+#include "reference.hpp"
+
+#include <immintrin.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <stdexcept>
+
+namespace gufo::models::muse_glimmer {
+namespace {
+
+constexpr float kMinScale = 0x1p-24F;
+
+float Half(const std::uint8_t* data, std::size_t index) {
+  std::uint16_t bits;
+  std::memcpy(&bits, data + 2 * index, 2);
+  return _cvtsh_ss(bits);
+}
+
+float RoundToHalf(float value) {
+  return _cvtsh_ss(_cvtss_sh(value, _MM_FROUND_TO_NEAREST_INT));
+}
+
+float Dot(const float* a, const float* b, std::size_t n) {
+  float sum = 0.0F;
+#pragma omp simd reduction(+ : sum)
+  for (std::size_t i = 0; i < n; ++i)
+    sum += a[i] * b[i];
+  return sum;
+}
+
+/// A [tokens][width] matrix.
+struct Rows {
+  Rows(std::size_t count_in, std::size_t width_in)
+      : count(count_in), width(width_in), values(count_in * width_in) {}
+  float* operator[](std::size_t row) { return values.data() + row * width; }
+  const float* operator[](std::size_t row) const {
+    return values.data() + row * width;
+  }
+  std::size_t count, width;
+  std::vector<float> values;
+};
+
+void RmsNorm(float* x, std::size_t n, const float* gain, float eps) {
+  double sum = 0.0;
+  for (std::size_t i = 0; i < n; ++i)
+    sum += double{x[i]} * x[i];
+  const auto scale =
+      static_cast<float>(1.0 / std::sqrt(sum / static_cast<double>(n) + eps));
+  for (std::size_t i = 0; i < n; ++i)
+    x[i] *= scale * (gain != nullptr ? gain[i] : 1.0F);
+}
+
+void RmsNorm(Rows& x, const std::vector<float>& gain, float eps) {
+  for (std::size_t t = 0; t < x.count; ++t)
+    RmsNorm(x[t], x.width, gain.data(), eps);
+}
+
+void Quantize(Rows& x, const ReferenceOptions& options) {
+  if (!options.int8_activations)
+    return;
+  for (std::size_t t = 0; t < x.count; ++t)
+    QuantizeActivations({x[t], x.width});
+}
+
+Rows Multiply(const PackedMatrix& matrix, const Rows& x) {
+  if (x.width != matrix.cols)
+    throw std::logic_error("reference: projection width mismatch");
+  Rows y(x.count, matrix.rows);
+#pragma omp parallel
+  {
+    std::vector<float> weights(matrix.cols);
+#pragma omp for schedule(static)
+    for (std::int64_t row = 0; row < std::int64_t{matrix.rows}; ++row) {
+      DecodeRow(matrix, static_cast<std::uint32_t>(row), weights.data());
+      for (std::size_t t = 0; t < x.count; ++t)
+        y[t][row] = Dot(weights.data(), x[t], matrix.cols);
+    }
+  }
+  return y;
+}
+
+/// Half-split rotary embedding of one head at `position`.
+void Rotate(float* head, std::uint32_t dim, std::size_t position, float theta) {
+  const std::uint32_t half = dim / 2;
+  for (std::uint32_t i = 0; i < half; ++i) {
+    const double angle = static_cast<double>(position) *
+                         std::pow(double{theta}, -double(i) / half);
+    const auto c = static_cast<float>(std::cos(angle));
+    const auto s = static_cast<float>(std::sin(angle));
+    const float a = head[i];
+    const float b = head[i + half];
+    head[i] = a * c - b * s;
+    head[i + half] = b * c + a * s;
+  }
+}
+
+Rows Attention(const Config& c, const LayerWeights& w, std::uint32_t layer,
+               Rows x, const ReferenceOptions& options) {
+  Quantize(x, options);
+  Rows q = Multiply(w.q, x);
+  Rows k = Multiply(w.k, x);
+  Rows v = Multiply(w.v, x);
+  const Rows gate = Multiply(w.attn_gate, x);
+  const std::uint32_t dim = c.head_dim;
+  for (std::size_t t = 0; t < x.count; ++t) {
+    for (std::uint32_t h = 0; h < c.num_heads; ++h) {
+      float* head = q[t] + std::size_t{h} * dim;
+      RmsNorm(head, dim, nullptr, c.rms_eps);
+      for (std::uint32_t i = 0; i < dim; ++i)
+        head[i] *= c.qk_scale;
+      if (c.IsSliding(layer))
+        Rotate(head, dim, t, c.rope_theta[layer]);
+    }
+    for (std::uint32_t h = 0; h < c.num_kv_heads; ++h) {
+      float* head = k[t] + std::size_t{h} * dim;
+      RmsNorm(head, dim, nullptr, c.rms_eps);
+      if (c.IsSliding(layer))
+        Rotate(head, dim, t, c.rope_theta[layer]);
+    }
+    if (!c.IsSliding(layer) && options.int4_global_kv) {
+      QuantizeKv({k[t], k.width});
+      QuantizeKv({v[t], v.width});
+    }
+  }
+
+  Rows out(x.count, c.QDim());
+  const std::uint32_t share = c.num_heads / c.num_kv_heads;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
+#pragma omp parallel for schedule(dynamic)
+  for (std::int64_t t = 0; t < static_cast<std::int64_t>(x.count); ++t) {
+    const std::int64_t first =
+        c.IsSliding(layer)
+            ? std::max<std::int64_t>(0, t + 1 - std::int64_t{c.sliding_window})
+            : 0;
+    std::vector<float> score(static_cast<std::size_t>(t + 1 - first));
+    for (std::uint32_t h = 0; h < c.num_heads; ++h) {
+      const std::size_t kv = std::size_t{h / share} * dim;
+      const float* query = q[t] + std::size_t{h} * dim;
+      float top = -INFINITY;
+      for (std::int64_t s = first; s <= t; ++s) {
+        score[s - first] = scale * Dot(query, k[s] + kv, dim);
+        top = std::max(top, score[s - first]);
+      }
+      double total = 0.0;
+      for (float& value : score) {
+        value = std::exp(value - top);
+        total += value;
+      }
+      float* result = out[t] + std::size_t{h} * dim;
+      for (std::int64_t s = first; s <= t; ++s) {
+        const auto p = static_cast<float>(score[s - first] / total);
+        const float* value = v[s] + kv;
+        for (std::uint32_t i = 0; i < dim; ++i)
+          result[i] += p * value[i];
+      }
+    }
+    for (std::uint32_t i = 0; i < c.QDim(); ++i)
+      out[t][i] /= 1.0F + std::exp(-gate[t][i]);
+  }
+  Quantize(out, options);
+  return Multiply(w.o, out);
+}
+
+Rows FeedForward(const LayerWeights& w, Rows x,
+                 const ReferenceOptions& options) {
+  Quantize(x, options);
+  const Rows gate = Multiply(w.ffn_gate, x);
+  Rows hidden = Multiply(w.ffn_up, x);
+  for (std::size_t i = 0; i < hidden.values.size(); ++i) {
+    const float g = gate.values[i];
+    hidden.values[i] *= g / (1.0F + std::exp(-g));
+  }
+  Quantize(hidden, options);
+  return Multiply(w.ffn_down, hidden);
+}
+
+void Add(Rows& x, const Rows& y) {
+  for (std::size_t i = 0; i < x.values.size(); ++i)
+    x.values[i] += y.values[i];
+}
+
+}  // namespace
+
+void DecodeRow(const PackedMatrix& matrix, std::uint32_t row, float* out) {
+  const std::size_t groups = matrix.cols / kGroupSize;
+  const std::uint8_t* codes =
+      matrix.codes + std::size_t{row} * (matrix.cols / 2);
+  for (std::size_t g = 0; g < groups; ++g) {
+    const float scale = Half(matrix.scale, row * groups + g);
+    const float offset = Half(matrix.offset, row * groups + g);
+    float table[16];
+    for (int code = 0; code < 16; ++code)
+      table[code] = (static_cast<float>(code) + offset) * scale;
+    for (std::size_t i = 0; i < kGroupSize / 2; ++i) {
+      const std::uint8_t byte = codes[g * (kGroupSize / 2) + i];
+      *out++ = table[byte & 0x0FU];
+      *out++ = table[byte >> 4U];
+    }
+  }
+}
+
+void QuantizeActivations(std::span<float> row) {
+  float top = 0.0F;
+  for (const float value : row)
+    top = std::max(top, std::fabs(value));
+  const float scale = RoundToHalf(std::max(top / 127.0F, kMinScale));
+  for (float& value : row)
+    value = std::clamp(std::nearbyint(value / scale), -127.0F, 127.0F) * scale;
+}
+
+void QuantizeKv(std::span<float> row) {
+  constexpr std::size_t kGroup = 32;
+  if (row.size() % kGroup != 0)
+    throw std::logic_error("reference: KV width is not a multiple of 32");
+  for (std::size_t at = 0; at < row.size(); at += kGroup) {
+    const auto group = row.subspan(at, kGroup);
+    const auto [low, high] = std::ranges::minmax(group);
+    const float span = high - low > 0.0F ? high - low : std::fabs(high);
+    const float scale = RoundToHalf(std::max(span / 15.0F, kMinScale));
+    const float offset = RoundToHalf(low / scale);
+    for (float& value : group) {
+      const float code =
+          std::clamp(std::nearbyint(value / scale - offset), 0.0F, 15.0F);
+      value = (code + offset) * scale;
+    }
+  }
+}
+
+std::vector<float> ReferenceLogits(const ModelWeights& model,
+                                   std::span<const std::int32_t> tokens,
+                                   const ReferenceOptions& options) {
+  const Config& c = model.config;
+  Rows x(tokens.size(), c.hidden_size);
+  for (std::size_t t = 0; t < tokens.size(); ++t) {
+    if (tokens[t] < 0 || std::uint32_t(tokens[t]) >= c.vocab_size)
+      throw std::invalid_argument("reference: token outside the vocabulary");
+    DecodeRow(model.embedding, static_cast<std::uint32_t>(tokens[t]), x[t]);
+    RmsNorm(x[t], x.width, nullptr, c.rms_eps);
+  }
+  for (std::uint32_t i = 0; i < c.num_layers; ++i) {
+    const LayerWeights& w = model.layers[i];
+    Rows h = x;
+    RmsNorm(h, w.attn_norm, c.rms_eps);
+    h = Attention(c, w, i, std::move(h), options);
+    RmsNorm(h, w.post_attn_norm, c.post_norm_eps);
+    Add(x, h);
+    h = x;
+    RmsNorm(h, w.ffn_norm, c.rms_eps);
+    h = FeedForward(w, std::move(h), options);
+    RmsNorm(h, w.post_ffn_norm, c.post_norm_eps);
+    Add(x, h);
+  }
+  RmsNorm(x, model.output_norm, c.rms_eps);
+  Quantize(x, options);
+  Rows logits = Multiply(model.lm_head, x);
+  for (float& value : logits.values) {
+    value = c.final_logit_softcap *
+            std::tanh(value * c.output_multiplier / c.final_logit_softcap);
+  }
+  return std::move(logits.values);
+}
+
+}  // namespace gufo::models::muse_glimmer

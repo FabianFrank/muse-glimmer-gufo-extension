@@ -1,0 +1,68 @@
+# Muse Glimmer 1.5 30B, served from Meta's packed INT4 safetensors directory.
+
+# Host side: configuration, weight binding, artifact probe, registration.
+gufo_extension_target(
+  NAME gufo_muse_glimmer
+  SOURCES
+    config.cpp
+    extension.cpp
+    probe.cpp
+    weights.cpp
+  LINK_LIBRARIES
+    gufo_ext_runtime
+    gufo_ext_core
+)
+if(TARGET gufo_muse_glimmer)
+  target_include_directories(gufo_muse_glimmer PUBLIC
+    "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
+endif()
+
+# The CPU oracle the GPU kernels are tested against; validation builds only.
+# It keeps its own optimization flags in every configuration, because it is
+# unusable without them.
+gufo_extension_target(
+  NAME gufo_muse_glimmer_reference
+  SOURCES reference.cpp
+  LINK_LIBRARIES gufo_muse_glimmer gufo_ext_runtime
+)
+if(TARGET gufo_muse_glimmer_reference)
+  find_package(OpenMP REQUIRED)
+  target_compile_options(gufo_muse_glimmer_reference PRIVATE
+    -O3 -mavx2 -mfma -mf16c)
+  target_link_libraries(gufo_muse_glimmer_reference PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+if(BUILD_TESTING AND NOT TARGET muse_glimmer_tests)
+  add_custom_target(muse_glimmer_tests)
+endif()
+
+function(_muse_glimmer_test name)
+  set(target muse_glimmer_${name}_test)
+  gufo_extension_target(
+    NAME ${target}
+    SOURCES tests/${name}_test.cpp
+    LINK_LIBRARIES ${ARGN} gufo_muse_glimmer gufo_ext_runtime)
+  if(TARGET ${target})
+    add_test(NAME muse_glimmer.${name} COMMAND ${target})
+    set_tests_properties(muse_glimmer.${name} PROPERTIES
+      LABELS "muse_glimmer;cpu" SKIP_RETURN_CODE 77)
+    add_dependencies(muse_glimmer_tests ${target})
+  endif()
+endfunction()
+
+_muse_glimmer_test(config)
+_muse_glimmer_test(weights gufo_muse_glimmer_reference)
+
+# Prints the oracle's logits for given token ids; see tools/compare_llama.py.
+gufo_extension_target(
+  NAME muse_glimmer_reference_probe
+  SOURCES tests/reference_probe.cpp
+  LINK_LIBRARIES gufo_muse_glimmer_reference gufo_muse_glimmer gufo_ext_runtime
+)
+if(TARGET muse_glimmer_reference_probe)
+  set_target_properties(muse_glimmer_reference_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE)
+endif()
+
+install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
+  DESTINATION share/licenses/gufo/extensions/muse_glimmer)
