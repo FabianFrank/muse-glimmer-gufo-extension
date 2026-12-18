@@ -9,7 +9,7 @@
 namespace gufo::models::muse_glimmer::rocm {
 
 /// A packed INT4 matrix in device memory, in the file's layout
-/// (PackedMatrix), each array 4-byte aligned.
+/// (PackedMatrix). The codes are 16-byte aligned.
 struct DeviceMatrix {
   std::uint32_t rows{0};
   std::uint32_t cols{0};
