@@ -21,6 +21,9 @@
     "gufo_muse_glimmer":            {"requires": []},
     "gufo_muse_glimmer_hip":        {"requires": ["hip"]},
     "gufo_muse_glimmer_reference":  {"requires": ["testing"]},
+    "muse_glimmer_chat_template_test": {"requires": ["testing"], "role": "test"},
+    "muse_glimmer_output_stream_test": {"requires": ["testing"], "role": "test"},
+    "muse_glimmer_tokenizer_test":  {"requires": ["testing"], "role": "test"},
     "muse_glimmer_config_test":     {"requires": ["testing"], "role": "test"},
     "muse_glimmer_weights_test":    {"requires": ["testing"], "role": "test"},
     "muse_glimmer_projection_test": {"requires": ["hip", "testing"], "role": "test"},
@@ -28,5 +31,5 @@
     "muse_glimmer_gpu_probe":       {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_reference_probe": {"requires": ["testing"], "role": "test"}
   },
-  "licenses": ["LICENSE"]
+  "licenses": ["LICENSE", "LICENSES/inkling2-gufo.txt"]
 }

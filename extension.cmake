@@ -1,12 +1,18 @@
 # Muse Glimmer 1.5 30B, served from Meta's packed INT4 safetensors directory.
 
-# Host side: configuration, weight binding, artifact probe, registration.
+# Host side: configuration, weight binding, text formats, registration.
 gufo_extension_target(
   NAME gufo_muse_glimmer
   SOURCES
+    chat_template.cpp
     config.cpp
     extension.cpp
+    output_stream.cpp
+    pretokenizer.cpp
     probe.cpp
+    tokenizer.cpp
+    unicode.cpp
+    unicode_tables.cpp
     weights.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -61,6 +67,8 @@ function(_muse_glimmer_test name)
     SOURCES tests/${name}_test.cpp
     LINK_LIBRARIES ${ARGN} gufo_muse_glimmer gufo_ext_runtime)
   if(TARGET ${target})
+    target_compile_definitions(${target} PRIVATE
+      MUSE_GLIMMER_FIXTURES="${GUFO_EXTENSION_BUILD_ROOT}/tests/fixtures")
     add_test(NAME muse_glimmer.${name} COMMAND ${target})
     set_tests_properties(muse_glimmer.${name} PROPERTIES
       LABELS "muse_glimmer;cpu" SKIP_RETURN_CODE 77)
@@ -68,7 +76,10 @@ function(_muse_glimmer_test name)
   endif()
 endfunction()
 
+_muse_glimmer_test(chat_template)
 _muse_glimmer_test(config)
+_muse_glimmer_test(output_stream)
+_muse_glimmer_test(tokenizer)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
 foreach(name IN ITEMS projection executor)
   _muse_glimmer_test(${name}
@@ -102,4 +113,5 @@ if(TARGET muse_glimmer_reference_probe)
 endif()
 
 install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
+  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/inkling2-gufo.txt"
   DESTINATION share/licenses/gufo/extensions/muse_glimmer)
