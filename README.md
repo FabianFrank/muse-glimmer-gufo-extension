@@ -10,8 +10,8 @@ Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
 ## Status
 
-**In development: it cannot generate text yet.** There is no GPU engine and no
-text runner.
+**In development: it cannot generate text yet.** The GPU forward
+pass works, but there is no tokenizer or text runner.
 
 | Part | State |
 | --- | --- |
@@ -20,7 +20,8 @@ text runner.
 | Tokenizer, chat template, tool calls | Not started |
 | GPU INT4 projection for decode (1 to 16 rows) | Done |
 | GPU INT4 projection for prefill | Done |
-| Attention, sessions, prompt cache, serving | Not started |
+| GPU forward pass (prefill, decode, verification batches) | Done |
+| Sessions, prompt cache, serving | Not started |
 | DFlash2 drafting | Not started |
 | Images and video | Not started |
 
@@ -38,6 +39,25 @@ the CPU reference on the INT4 safetensors. December 19, 2026, 32 tokens each:
 llama.cpp does not apply the trained rounding, so the second row measures that
 difference, not an error. The check covers short prompts only: it does not
 reach the 2,048-token sliding window.
+
+## GPU forward pass
+
+`muse_glimmer_gpu_probe` on a Ryzen AI MAX+ 395 (Radeon 8060S), December 19,
+2026, without drafting:
+
+| Depth | Prefill, 2,048 tokens | Decode | 8 tokens at once |
+| ---: | ---: | ---: | ---: |
+| 0 | 730 tok/s | 14.97 tok/s | 73.8 ms |
+| 16,384 | 641 tok/s | 14.42 tok/s | 77.4 ms |
+| 32,768 | 596 tok/s | 14.13 tok/s | 79.9 ms |
+
+Batches of up to 16 tokens give exactly the logits of one token at a time.
+Against the CPU reference on 384 tokens of English documentation, decode has a
+mean KL divergence of 0.032 and the same top token in 362 positions. That is
+the effect of storing queries, keys and values as binary16: small differences
+move some activations to a neighboring INT8 code, and the reference with the
+same binary16 storage is 0.035 away. Against the reference without trained
+rounding, the GPU is at 0.022 and the exact reference at 0.024.
 
 ## Build and test
 

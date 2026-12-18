@@ -7,3 +7,4 @@
 - Add a CPU reference with the trained INT8 activation and INT4 KV rounding.
 - Add the GPU INT4 projection for decode and draft verification.
 - Add the GPU INT4 projection for prefill.
+- Add the GPU forward pass: attention, norms, KV caches and the executor.

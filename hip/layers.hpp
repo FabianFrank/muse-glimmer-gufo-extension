@@ -1,0 +1,116 @@
+#ifndef GUFO_MODELS_MUSE_GLIMMER_HIP_LAYERS_HPP_
+#define GUFO_MODELS_MUSE_GLIMMER_HIP_LAYERS_HPP_
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "hip/packed_gemv.hpp"
+
+namespace gufo::models::muse_glimmer::rocm {
+
+/// Every kernel here computes a row from that row alone, in a fixed order, so
+/// a row does not depend on the batch it runs in.
+
+/// Widest row EmbedTokens and AddNormQuantize take.
+inline constexpr std::uint32_t kMaxNormColumns = 8192;
+
+/// x[r] = rms(embedding row of tokens[r]). `tokens` is device-accessible.
+void EmbedTokens(const DeviceMatrix& embedding, const std::int32_t* tokens,
+                 float* x, std::uint32_t rows, float eps, hipStream_t stream);
+
+/// x[r] += rms(add[r]) * add_gain (skipped when `add` is null), then
+/// out[r] = QuantizeActivations(rms(x[r]) * gain).
+struct AddNormArgs {
+  float* x;
+  const float* add;
+  const float* add_gain;
+  float add_eps;
+  const float* gain;
+  float eps;
+  DeviceActivations out;
+  std::uint32_t rows;
+  std::uint32_t cols;
+};
+void AddNormQuantize(const AddNormArgs& args, hipStream_t stream);
+
+/// out[r] = QuantizeActivations(silu(gate[r]) * up[r]).
+void SwiGluQuantize(const float* gate, const float* up,
+                    const DeviceActivations& out, std::uint32_t rows,
+                    std::uint32_t cols, hipStream_t stream);
+
+/// logits = cap * tanh(logits * multiplier / cap).
+void CapLogits(float* logits, std::size_t count, float multiplier, float cap,
+               hipStream_t stream);
+
+/// best[r] = the index of the largest value of logits[r], the lowest one among
+/// equals.
+void ArgmaxRows(const float* logits, std::int32_t* best, std::uint32_t rows,
+                std::uint32_t cols, hipStream_t stream);
+
+// Attention. Heads have 128 components, and 16 query heads share a KV head,
+// so one token's queries of one KV head are a 16 x 16 matrix-core operand.
+inline constexpr std::uint32_t kHeadDim = 128;
+inline constexpr std::uint32_t kShare = 16;
+/// Keys are stored in tiles of 16 positions, binary16. With
+/// tile = (position / 16) % ring_tiles:
+///   k[tile][kv_head][position % 16][dim], v[tile][kv_head][dim][position % 16]
+inline constexpr std::uint32_t kKeyTile = 16;
+
+/// One session's keys and values of one layer. Every slot must hold finite
+/// values, written or not.
+struct KvView {
+  std::uint16_t* k;
+  std::uint16_t* v;
+  std::uint32_t ring_tiles;
+};
+
+/// Normalizes, scales and rotates the projected rows at consecutive
+/// positions. Queries go to `q_out` [rows][heads][128] as binary16, carrying
+/// the attention scale in log2 units; keys and values go to the cache.
+struct PrepareArgs {
+  const float* q;
+  const float* k;
+  const float* v;
+  std::uint16_t* q_out;
+  KvView cache;
+  std::uint32_t rows;
+  std::uint32_t kv_heads;
+  std::uint32_t first_position;
+  float eps;
+  float qk_scale;
+  /// [64] turns per position of each rotary pair; null leaves keys and
+  /// queries unrotated.
+  const double* turns;
+  bool int4_kv;  ///< Trained INT4 rounding of keys and values.
+};
+void PrepareAttention(const PrepareArgs& args, hipStream_t stream);
+
+/// out[r] [heads * 128] = attention of query row r over the positions
+/// (p - window, p] of the cache (all up to p with window 0), times
+/// sigmoid(gate[r]).
+struct AttentionArgs {
+  const std::uint16_t* q;
+  const float* gate;
+  KvView cache;
+  float* out;
+  float* partials;  ///< AttentionPartialFloats, for up to kMaxGemvRows rows
+  std::uint32_t rows;
+  std::uint32_t kv_heads;
+  std::uint32_t first_position;
+  std::uint32_t window;
+  /// Positions per partial, a multiple of 16. Partials start at multiples of
+  /// it, so it must not change between calls whose rows should agree.
+  std::uint32_t segment;
+};
+/// Up to kMaxGemvRows rows split their keys into partials, and a row's result
+/// does not depend on the batch. Longer batches take one pass per row.
+void Attention(const AttentionArgs& args, hipStream_t stream);
+[[nodiscard]] std::size_t AttentionPartialFloats(std::uint32_t kv_heads,
+                                                 std::uint32_t max_keys,
+                                                 std::uint32_t segment);
+
+}  // namespace gufo::models::muse_glimmer::rocm
+
+#endif  // GUFO_MODELS_MUSE_GLIMMER_HIP_LAYERS_HPP_

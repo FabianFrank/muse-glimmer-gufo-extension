@@ -1,0 +1,345 @@
+#include "hip/layers.hpp"
+
+#include <stdexcept>
+
+#include "hip/device.hip.hpp"
+
+namespace gufo::models::muse_glimmer::rocm {
+namespace {
+
+constexpr std::uint32_t kGroupsPerWave = kMaxNormColumns / kGroup / kWaves;
+
+// Row layout of these kernels: wave w takes groups w, w + 8, ... and lane l
+// columns 8 l .. 8 l + 7 of each.
+
+__global__ void __launch_bounds__(kThreads)
+    EmbedKernel(const std::uint32_t* codes, const std::uint16_t* scales,
+                const std::uint16_t* offsets, const std::int32_t* tokens,
+                float* x, std::uint32_t cols, float eps) {
+  __shared__ float scratch[kWaves];
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t wave = threadIdx.x / kLanes;
+  const std::uint32_t groups = cols / kGroup;
+  const auto token = static_cast<std::size_t>(tokens[blockIdx.x]);
+  codes += token * (cols / 8);
+  scales += token * groups;
+  offsets += token * groups;
+  x += std::size_t{blockIdx.x} * cols;
+  float value[kGroupsPerWave][8];
+  float squares = 0.0F;
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+    if (g < groups) {
+      const std::uint32_t word = codes[g * kLanes + lane];
+      const float scale = Half(scales[g]);
+      const float offset = Half(offsets[g]);
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        value[n][i] =
+            (static_cast<float>((word >> (4 * i)) & 15U) + offset) * scale;
+        squares = fmaf(value[n][i], value[n][i], squares);
+      }
+    }
+  }
+  const float scale = 1.0F / sqrtf(BlockSum(squares, scratch) / cols + eps);
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+    if (g < groups) {
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i)
+        x[g * kGroup + lane * 8 + i] = value[n][i] * scale;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kThreads) AddNormKernel(AddNormArgs a) {
+  __shared__ float scratch[kWaves];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t wave = threadIdx.x / kLanes;
+  const std::uint32_t groups = a.cols / kGroup;
+  float* x = a.x + std::size_t{row} * a.cols;
+  const auto column = [&](std::uint32_t g, std::uint32_t i) {
+    return g * kGroup + lane * 8 + i;
+  };
+  float value[kGroupsPerWave][8];
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i)
+      value[n][i] = g < groups ? x[column(g, i)] : 0.0F;
+  }
+  if (a.add != nullptr) {
+    const float* add = a.add + std::size_t{row} * a.cols;
+    float addend[kGroupsPerWave][8];
+    float squares = 0.0F;
+#pragma unroll
+    for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+      const std::uint32_t g = wave + n * kWaves;
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        addend[n][i] = g < groups ? add[column(g, i)] : 0.0F;
+        squares = fmaf(addend[n][i], addend[n][i], squares);
+      }
+    }
+    const float scale =
+        1.0F / sqrtf(BlockSum(squares, scratch) / a.cols + a.add_eps);
+#pragma unroll
+    for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+      const std::uint32_t g = wave + n * kWaves;
+      if (g < groups) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          value[n][i] += addend[n][i] * (scale * a.add_gain[column(g, i)]);
+          x[column(g, i)] = value[n][i];
+        }
+      }
+    }
+  }
+  float squares = 0.0F;
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i)
+      squares = fmaf(value[n][i], value[n][i], squares);
+  }
+  const float scale = 1.0F / sqrtf(BlockSum(squares, scratch) / a.cols + a.eps);
+  float top = 0.0F;
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      value[n][i] *= g < groups ? scale * a.gain[column(g, i)] : 0.0F;
+      top = fmaxf(top, fabsf(value[n][i]));
+    }
+  }
+  const float step = ActivationScale(BlockMax(top, scratch));
+  if (threadIdx.x == 0)
+    a.out.scale[row] = step;
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+    if (g < groups)
+      StoreActivationGroup(value[n], step, g,
+                           a.out.codes + std::size_t{row} * (a.cols / 4),
+                           a.out.sums + std::size_t{row} * groups);
+  }
+}
+
+__device__ __forceinline__ float SwiGlu(float gate, float up) {
+  return gate / (1.0F + expf(-gate)) * up;
+}
+
+__global__ void __launch_bounds__(kThreads)
+    SwiGluKernel(const float* gate, const float* up, DeviceActivations out,
+                 std::uint32_t cols) {
+  __shared__ float scratch[kWaves];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t groups = cols / kGroup;
+  gate += std::size_t{row} * cols;
+  up += std::size_t{row} * cols;
+  float top = 0.0F;
+  for (std::uint32_t g = threadIdx.x / kLanes; g < groups; g += kWaves) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const std::uint32_t at = g * kGroup + lane * 8 + i;
+      top = fmaxf(top, fabsf(SwiGlu(gate[at], up[at])));
+    }
+  }
+  const float step = ActivationScale(BlockMax(top, scratch));
+  if (threadIdx.x == 0)
+    out.scale[row] = step;
+  for (std::uint32_t g = threadIdx.x / kLanes; g < groups; g += kWaves) {
+    float value[8];
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const std::uint32_t at = g * kGroup + lane * 8 + i;
+      value[i] = SwiGlu(gate[at], up[at]);
+    }
+    StoreActivationGroup(value, step, g,
+                         out.codes + std::size_t{row} * (cols / 4),
+                         out.sums + std::size_t{row} * groups);
+  }
+}
+
+__global__ void CapKernel(float* logits, std::size_t count, float multiplier,
+                          float cap) {
+  for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+       i < count; i += std::size_t{gridDim.x} * blockDim.x)
+    logits[i] = cap * tanhf(logits[i] * multiplier / cap);
+}
+
+__global__ void __launch_bounds__(kThreads)
+    ArgmaxKernel(const float* logits, std::int32_t* best, std::uint32_t cols) {
+  __shared__ float tops[kThreads];
+  __shared__ std::uint32_t indices[kThreads];
+  const std::uint32_t id = threadIdx.x;
+  logits += std::size_t{blockIdx.x} * cols;
+  float top = -INFINITY;
+  std::uint32_t index = id;
+  for (std::uint32_t i = id; i < cols; i += kThreads) {
+    if (logits[i] > top) {
+      top = logits[i];
+      index = i;
+    }
+  }
+  tops[id] = top;
+  indices[id] = index;
+  __syncthreads();
+  for (std::uint32_t step = kThreads / 2; step > 0; step /= 2) {
+    if (id < step) {
+      const float other = tops[id + step];
+      const std::uint32_t other_index = indices[id + step];
+      if (other > tops[id] ||
+          (other == tops[id] && other_index < indices[id])) {
+        tops[id] = other;
+        indices[id] = other_index;
+      }
+    }
+    __syncthreads();
+  }
+  if (id == 0)
+    best[blockIdx.x] = static_cast<std::int32_t>(indices[0]);
+}
+
+/// One wave per head: lane l holds components l + 32 e, e < 4.
+__global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
+  constexpr std::uint32_t kQuarters = kHeadDim / kLanes;
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t heads = a.kv_heads * kShare;
+  const std::uint32_t position = a.first_position + row;
+  const std::size_t tile = position / kKeyTile % a.cache.ring_tiles;
+  const std::uint32_t slot = position % kKeyTile;
+  // Rotary pairs (l, l + 64) and (l + 32, l + 96).
+  float sine[2] = {0.0F, 0.0F};
+  float cosine[2] = {1.0F, 1.0F};
+  if (a.turns != nullptr) {
+#pragma unroll
+    for (std::uint32_t e = 0; e < 2; ++e) {
+      const double turns = position * a.turns[lane + 32 * e];
+      sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
+                &cosine[e]);
+    }
+  }
+  for (std::uint32_t job = threadIdx.x / kLanes; job < heads + 2 * a.kv_heads;
+       job += kWaves) {
+    const bool query = job < heads;
+    const bool value_job = job >= heads + a.kv_heads;
+    const std::uint32_t head = query       ? job
+                               : value_job ? job - heads - a.kv_heads
+                                           : job - heads;
+    const float* source =
+        (query ? a.q + std::size_t{row} * heads * kHeadDim
+               : (value_job ? a.v : a.k) +
+                     std::size_t{row} * a.kv_heads * kHeadDim) +
+        head * kHeadDim;
+    float c[kQuarters];
+#pragma unroll
+    for (std::uint32_t e = 0; e < kQuarters; ++e)
+      c[e] = source[lane + 32 * e];
+    if (!value_job) {
+      float squares = 0.0F;
+#pragma unroll
+      for (std::uint32_t e = 0; e < kQuarters; ++e)
+        squares = fmaf(c[e], c[e], squares);
+      float scale = 1.0F / sqrtf(WaveSum(squares) / kHeadDim + a.eps);
+      if (query) {
+        // qk_scale / sqrt(128) * log2(e): scores then exponentiate base 2.
+        scale *= a.qk_scale * (1.44269504F / 11.3137085F);
+      }
+#pragma unroll
+      for (std::uint32_t e = 0; e < kQuarters; ++e)
+        c[e] *= scale;
+#pragma unroll
+      for (std::uint32_t e = 0; e < 2; ++e) {
+        const float low = c[e];
+        const float high = c[e + 2];
+        c[e] = low * cosine[e] - high * sine[e];
+        c[e + 2] = high * cosine[e] + low * sine[e];
+      }
+    }
+    if (query) {
+      auto* out = reinterpret_cast<__half*>(a.q_out) +
+                  (std::size_t{row} * heads + head) * kHeadDim;
+#pragma unroll
+      for (std::uint32_t e = 0; e < kQuarters; ++e)
+        out[lane + 32 * e] = SaturateToHalf(c[e]);
+      continue;
+    }
+    if (a.int4_kv) {
+      // QuantizeKv: every 32 consecutive components, so one `e`.
+#pragma unroll
+      for (std::uint32_t e = 0; e < kQuarters; ++e) {
+        const float high = WaveMax(c[e]);
+        const float low = -WaveMax(-c[e]);
+        const float span = high - low > 0.0F ? high - low : fabsf(high);
+        const float scale = RoundToHalf(fmaxf(span / 15.0F, 0x1p-24F));
+        const float offset = RoundToHalf(low / scale);
+        const float code =
+            fminf(fmaxf(rintf(c[e] / scale - offset), 0.0F), 15.0F);
+        c[e] = (code + offset) * scale;
+      }
+    }
+    const std::size_t base = (tile * a.kv_heads + head) * kKeyTile * kHeadDim;
+    auto* out = reinterpret_cast<__half*>(value_job ? a.cache.v : a.cache.k);
+#pragma unroll
+    for (std::uint32_t e = 0; e < kQuarters; ++e) {
+      const std::uint32_t dim = lane + 32 * e;
+      out[base + (value_job ? dim * kKeyTile + slot : slot * kHeadDim + dim)] =
+          SaturateToHalf(c[e]);
+    }
+  }
+}
+
+}  // namespace
+
+void EmbedTokens(const DeviceMatrix& embedding, const std::int32_t* tokens,
+                 float* x, std::uint32_t rows, float eps, hipStream_t stream) {
+  if (embedding.cols > kMaxNormColumns)
+    throw std::invalid_argument("EmbedTokens: row too wide");
+  EmbedKernel<<<rows, kThreads, 0, stream>>>(embedding.codes, embedding.scale,
+                                             embedding.offset, tokens, x,
+                                             embedding.cols, eps);
+  CheckLaunch("EmbedTokens");
+}
+
+void AddNormQuantize(const AddNormArgs& args, hipStream_t stream) {
+  if (args.cols > kMaxNormColumns || args.cols % kGroup != 0)
+    throw std::invalid_argument("AddNormQuantize: unsupported width");
+  AddNormKernel<<<args.rows, kThreads, 0, stream>>>(args);
+  CheckLaunch("AddNormQuantize");
+}
+
+void SwiGluQuantize(const float* gate, const float* up,
+                    const DeviceActivations& out, std::uint32_t rows,
+                    std::uint32_t cols, hipStream_t stream) {
+  SwiGluKernel<<<rows, kThreads, 0, stream>>>(gate, up, out, cols);
+  CheckLaunch("SwiGluQuantize");
+}
+
+void CapLogits(float* logits, std::size_t count, float multiplier, float cap,
+               hipStream_t stream) {
+  const std::size_t blocks = (count + kThreads - 1) / kThreads;
+  CapKernel<<<static_cast<std::uint32_t>(blocks < 1024 ? blocks : 1024),
+              kThreads, 0, stream>>>(logits, count, multiplier, cap);
+  CheckLaunch("CapLogits");
+}
+
+void ArgmaxRows(const float* logits, std::int32_t* best, std::uint32_t rows,
+                std::uint32_t cols, hipStream_t stream) {
+  ArgmaxKernel<<<rows, kThreads, 0, stream>>>(logits, best, cols);
+  CheckLaunch("ArgmaxRows");
+}
+
+void PrepareAttention(const PrepareArgs& args, hipStream_t stream) {
+  PrepareKernel<<<args.rows, kThreads, 0, stream>>>(args);
+  CheckLaunch("PrepareAttention");
+}
+
+}  // namespace gufo::models::muse_glimmer::rocm

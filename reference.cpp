@@ -126,6 +126,13 @@ Rows Attention(const Config& c, const LayerWeights& w, std::uint32_t layer,
     }
   }
 
+  if (options.half_attention) {
+    for (Rows* rows : {&q, &k, &v}) {
+      for (float& value : rows->values)
+        value = RoundToHalf(value);
+    }
+  }
+
   Rows out(x.count, c.QDim());
   const std::uint32_t share = c.num_heads / c.num_kv_heads;
   const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
@@ -252,6 +259,8 @@ std::vector<float> ReferenceLogits(const ModelWeights& model,
     h = FeedForward(w, std::move(h), options);
     RmsNorm(h, w.post_ffn_norm, c.post_norm_eps);
     Add(x, h);
+    if (options.residuals != nullptr)
+      options.residuals->push_back(x.values);
   }
   RmsNorm(x, model.output_norm, c.rms_eps);
   Quantize(x, options);

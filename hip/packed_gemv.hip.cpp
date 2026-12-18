@@ -1,71 +1,31 @@
 #include "hip/packed_gemv.hpp"
 
-#include <hip/hip_fp16.h>
-
-#include <stdexcept>
-#include <string>
+#include "hip/device.hip.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
 
-constexpr std::uint32_t kGroup = 256;
-constexpr std::uint32_t kLanes = 32;  // one wave; also words per group
-constexpr std::uint32_t kThreads = 256;
-
-void Check(hipError_t status, const char* what) {
-  if (status != hipSuccess)
-    throw std::runtime_error(std::string(what) + ": " +
-                             hipGetErrorString(status));
-}
-
-__device__ __forceinline__ float Half(std::uint16_t bits) {
-  return __half2float(*reinterpret_cast<const __half*>(&bits));
-}
-
 /// One block per activation row.
-__global__ void QuantizeKernel(const float* x, std::uint32_t* codes,
-                               float* sums, float* scales, std::uint32_t cols) {
-  __shared__ float tops[kThreads];
+__global__ void QuantizeKernel(const float* x, DeviceActivations out,
+                               std::uint32_t cols) {
+  __shared__ float scratch[kWaves];
   const std::uint32_t row = blockIdx.x;
-  const std::uint32_t id = threadIdx.x;
+  const std::uint32_t lane = threadIdx.x % kLanes;
   x += std::size_t{row} * cols;
   float top = 0.0F;
-  for (std::uint32_t i = id; i < cols; i += kThreads)
+  for (std::uint32_t i = threadIdx.x; i < cols; i += kThreads)
     top = fmaxf(top, fabsf(x[i]));
-  tops[id] = top;
-  __syncthreads();
-  for (std::uint32_t step = kThreads / 2; step > 0; step /= 2) {
-    if (id < step)
-      tops[id] = fmaxf(tops[id], tops[id + step]);
-    __syncthreads();
-  }
-  const float scale =
-      __half2float(__float2half(fmaxf(tops[0] / 127.0F, 0x1p-24F)));
-  if (id == 0)
-    scales[row] = scale;
-
-  // Eight waves, each on its own groups; lane l packs columns 8l .. 8l+7.
-  const std::uint32_t lane = id % kLanes;
-  codes += std::size_t{row} * (cols / 4);
-  sums += std::size_t{row} * (cols / kGroup);
-  for (std::uint32_t g = id / kLanes; g < cols / kGroup;
-       g += kThreads / kLanes) {
-    std::uint32_t words[2] = {0, 0};
-    int sum = 0;
-    for (std::uint32_t i = 0; i < 8; ++i) {
-      const float value = x[g * kGroup + lane * 8 + i] / scale;
-      const int code =
-          static_cast<int>(fminf(fmaxf(rintf(value), -127.0F), 127.0F));
-      words[i % 2] |= (static_cast<std::uint32_t>(code) & 0xFFU)
-                      << (8 * (i / 2));
-      sum += code;
-    }
-    codes[(g * kLanes + lane) * 2] = words[0];
-    codes[(g * kLanes + lane) * 2 + 1] = words[1];
-    for (std::uint32_t step = kLanes / 2; step > 0; step /= 2)
-      sum += __shfl_xor(sum, step, kLanes);
-    if (lane == 0)
-      sums[g] = static_cast<float>(sum);
+  const float scale = ActivationScale(BlockMax(top, scratch));
+  if (threadIdx.x == 0)
+    out.scale[row] = scale;
+  for (std::uint32_t g = threadIdx.x / kLanes; g < cols / kGroup; g += kWaves) {
+    float values[8];
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i)
+      values[i] = x[g * kGroup + lane * 8 + i];
+    StoreActivationGroup(values, scale, g,
+                         out.codes + std::size_t{row} * (cols / 4),
+                         out.sums + std::size_t{row} * (cols / kGroup));
   }
 }
 
@@ -138,7 +98,7 @@ void Launch(const DeviceMatrix& w, const DeviceActivations& x, float* y,
       <<<(w.rows + kBlockRows - 1) / kBlockRows, kThreads, 0, stream>>>(
           w.codes, w.scale, w.offset, x.codes, x.sums, x.scale, y, w.rows,
           w.cols);
-  Check(hipGetLastError(), "PackedGemv");
+  CheckLaunch("PackedGemv");
 }
 
 }  // namespace
@@ -146,9 +106,8 @@ void Launch(const DeviceMatrix& w, const DeviceActivations& x, float* y,
 void QuantizeActivationRows(const float* x, const DeviceActivations& out,
                             std::uint32_t rows, std::uint32_t cols,
                             hipStream_t stream) {
-  QuantizeKernel<<<rows, kThreads, 0, stream>>>(x, out.codes, out.sums,
-                                                out.scale, cols);
-  Check(hipGetLastError(), "QuantizeActivationRows");
+  QuantizeKernel<<<rows, kThreads, 0, stream>>>(x, out, cols);
+  CheckLaunch("QuantizeActivationRows");
 }
 
 bool LaunchPackedGemv(const DeviceMatrix& w, const DeviceActivations& x,

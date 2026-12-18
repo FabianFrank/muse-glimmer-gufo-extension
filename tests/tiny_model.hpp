@@ -18,8 +18,8 @@ inline constexpr const char* kTinyConfig = R"({
   "quantization_config": {"quant_method": "fractional_q4", "format": "packed",
                           "bits": 4, "group_size": 256},
   "text_config": {
-    "num_hidden_layers": 4, "hidden_size": 256, "intermediate_size": 512,
-    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128,
+    "num_hidden_layers": 4, "hidden_size": 512, "intermediate_size": 1024,
+    "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128,
     "vocab_size": 16, "max_position_embeddings": 64, "sliding_window": 3,
     "rms_norm_eps": 1e-05, "post_norm_eps": 1e-08, "qk_scale_factor": 3.87,
     "output_multiplier": 0.2, "final_logit_softcapping": 20.0,
@@ -41,20 +41,20 @@ public:
            ("muse_glimmer_test_" + std::to_string(::getpid()) + "_" +
             std::to_string(counter++));
     std::filesystem::create_directories(path);
-    Matrix("model.language_model.embed_tokens", 16, 256);
-    Matrix("lm_head", 16, 256);
+    Matrix("model.language_model.embed_tokens", 16, 512);
+    Matrix("lm_head", 16, 512);
     Norm("model.language_model.norm");
     for (int i = 0; i < 4; ++i) {
       const std::string layer =
           "model.language_model.layers." + std::to_string(i) + ".";
-      Matrix(layer + "self_attn.q_proj", 512, 256);
-      Matrix(layer + "self_attn.k_proj", 256, 256);
-      Matrix(layer + "self_attn.v_proj", 256, 256);
-      Matrix(layer + "self_attn.gate_proj", 512, 256);
-      Matrix(layer + "self_attn.o_proj", 256, 512);
-      Matrix(layer + "mlp.gate_proj", 512, 256);
-      Matrix(layer + "mlp.up_proj", 512, 256);
-      Matrix(layer + "mlp.down_proj", 256, 512);
+      Matrix(layer + "self_attn.q_proj", 4096, 512);
+      Matrix(layer + "self_attn.k_proj", 256, 512);
+      Matrix(layer + "self_attn.v_proj", 256, 512);
+      Matrix(layer + "self_attn.gate_proj", 4096, 512);
+      Matrix(layer + "self_attn.o_proj", 512, 4096);
+      Matrix(layer + "mlp.gate_proj", 1024, 512);
+      Matrix(layer + "mlp.up_proj", 1024, 512);
+      Matrix(layer + "mlp.down_proj", 512, 1024);
       for (const char* norm :
            {"input_layernorm", "post_attention_layernorm",
             "pre_feedforward_layernorm", "post_feedforward_layernorm"})
@@ -96,12 +96,12 @@ private:
     Halves(name + ".weight_offset", rows, cols / 256, 0xC780);  // ~-7.5
   }
   void Norm(const std::string& name) {
-    std::vector<std::uint8_t> bytes(512);
+    std::vector<std::uint8_t> bytes(1024);
     for (std::size_t i = 0; i < bytes.size(); i += 2) {
       const auto value = std::uint16_t(0x3F00 + (random_() & 0x3FU));  // ~0.5
       std::memcpy(&bytes[i], &value, 2);
     }
-    tensors_.push_back({name + ".weight", "BF16", "[256]", std::move(bytes)});
+    tensors_.push_back({name + ".weight", "BF16", "[512]", std::move(bytes)});
   }
   static std::string Shape(int rows, int cols) {
     return "[" + std::to_string(rows) + "," + std::to_string(cols) + "]";

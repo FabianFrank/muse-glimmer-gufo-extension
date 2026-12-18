@@ -20,14 +20,15 @@ endif()
 # Device side.
 gufo_extension_target(
   NAME gufo_muse_glimmer_hip
-  SOURCES
+  SOURCES hip/device_model.cpp hip/executor.cpp
   LINK_LIBRARIES gufo_muse_glimmer gufo_ext_runtime gufo_ext_core gufo_ext_hip
 )
 if(TARGET gufo_muse_glimmer_hip)
   # A projection's rows must round the same at every batch width, so it keeps
   # strict floating-point semantics.
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
-    SOURCES hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp
+    SOURCES hip/attention.hip.cpp hip/layers.hip.cpp hip/packed_gemm.hip.cpp
+      hip/packed_gemv.hip.cpp
     OPTIONS -O3 -fno-fast-math -ffp-contract=off
       -Wno-unused-command-line-argument)
   target_include_directories(gufo_muse_glimmer_hip PUBLIC
@@ -69,11 +70,24 @@ endfunction()
 
 _muse_glimmer_test(config)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-_muse_glimmer_test(projection
-  gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
-if(TARGET muse_glimmer_projection_test)
-  set_tests_properties(muse_glimmer.projection PROPERTIES
-    LABELS "muse_glimmer;hip;gpu;gfx1151")
+foreach(name IN ITEMS projection executor)
+  _muse_glimmer_test(${name}
+    gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
+  if(TARGET muse_glimmer_${name}_test)
+    set_tests_properties(muse_glimmer.${name} PROPERTIES
+      LABELS "muse_glimmer;hip;gpu;gfx1151")
+  endif()
+endforeach()
+
+# Compares the GPU with the oracle on the released weights, and times it.
+gufo_extension_target(
+  NAME muse_glimmer_gpu_probe
+  SOURCES tests/gpu_probe.cpp
+  LINK_LIBRARIES gufo_muse_glimmer_hip gufo_muse_glimmer_reference
+    gufo_muse_glimmer gufo_ext_runtime gufo_ext_hip
+)
+if(TARGET muse_glimmer_gpu_probe)
+  set_target_properties(muse_glimmer_gpu_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # Prints the oracle's logits for given token ids; see tools/compare_llama.py.

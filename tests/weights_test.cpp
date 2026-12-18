@@ -57,7 +57,7 @@ void TestModel() {
   std::string error;
   const auto model = ModelWeights::Open(files.path, &error);
   CHECK(model);
-  CHECK(model->layers.size() == 4 && model->layers[0].o.cols == 512);
+  CHECK(model->layers.size() == 4 && model->layers[0].o.cols == 4096);
   // Stored gains are in [0.5, 0.75); only the layer norms add 1.
   CHECK(model->layers[0].attn_norm[0] >= 1.5F);
   CHECK(model->output_norm[0] >= 0.5F && model->output_norm[0] < 0.75F);

@@ -1,10 +1,8 @@
 #include "hip/packed_gemm.hpp"
 
-#include <hip/hip_fp16.h>
-
 #include <algorithm>
-#include <stdexcept>
-#include <string>
+
+#include "hip/device.hip.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
@@ -12,7 +10,7 @@ namespace {
 using v4i = int __attribute__((ext_vector_type(4)));
 using v8i = int __attribute__((ext_vector_type(8)));
 
-constexpr int kThreads = 256;
+constexpr int kBlock = static_cast<int>(kThreads);
 constexpr int kRows = 128;    // weight rows of a block
 constexpr int kTokens = 128;  // activation rows of a block
 constexpr int kStage = 128;   // columns staged at a time, half a scale group
@@ -20,16 +18,12 @@ constexpr int kRowTiles = 2;  // 16-row tiles of a wave; four waves of rows
 constexpr int kTokTiles = 4;  // 16-token tiles of a wave; two of tokens
 constexpr int kCodeChunks = kStage / 32;  // 16-byte chunks of a staged row
 constexpr int kActChunks = kStage / 16;
-constexpr int kCodePer = kRows * kCodeChunks / kThreads;  // per thread
-constexpr int kActPer = kTokens * kActChunks / kThreads;
-
-__device__ __forceinline__ float Half(std::uint16_t bits) {
-  return __half2float(__builtin_bit_cast(__half, bits));
-}
+constexpr int kCodePer = kRows * kCodeChunks / kBlock;  // per thread
+constexpr int kActPer = kTokens * kActChunks / kBlock;
 
 /// Block (row block, token tile) computes rows [row0, +128) of the weights
 /// for tokens [token0, +128). Each wave holds 32 rows by 64 tokens.
-__launch_bounds__(kThreads) __global__ void GemmKernel(
+__launch_bounds__(kBlock) __global__ void GemmKernel(
     const uint4* __restrict__ codes, const std::uint16_t* __restrict__ scales,
     const std::uint16_t* __restrict__ offsets, const uint4* __restrict__ x,
     const float* __restrict__ x_sums, const float* __restrict__ x_scales,
@@ -67,14 +61,14 @@ __launch_bounds__(kThreads) __global__ void GemmKernel(
   const auto fetch = [&](int stage) {
 #pragma unroll
     for (int p = 0; p < kCodePer; ++p) {
-      const int i = p * kThreads + tid;
+      const int i = p * kBlock + tid;
       const int row = min(row0 + i / kCodeChunks, m - 1);
       code[p] = codes[std::size_t(row) * (cols / 32) + stage * kCodeChunks +
                       i % kCodeChunks];
     }
 #pragma unroll
     for (int p = 0; p < kActPer; ++p) {
-      const int i = p * kThreads + tid;
+      const int i = p * kBlock + tid;
       const int token = token0 + i / kActChunks;
       act[p] = token < batch ? x[std::size_t(token) * (cols / 16) +
                                  stage * kActChunks + i % kActChunks]
@@ -100,13 +94,13 @@ __launch_bounds__(kThreads) __global__ void GemmKernel(
   const auto commit = [&](int stage) {
 #pragma unroll
     for (int p = 0; p < kCodePer; ++p) {
-      const int i = p * kThreads + tid;
+      const int i = p * kBlock + tid;
       const int row = i / kCodeChunks;
       s_codes[row][code_at(row, i % kCodeChunks)] = code[p];
     }
 #pragma unroll
     for (int p = 0; p < kActPer; ++p) {
-      const int i = p * kThreads + tid;
+      const int i = p * kBlock + tid;
       const int token = i / kActChunks;
       s_acts[token][act_at(token, i % kActChunks)] = act[p];
     }
@@ -243,10 +237,7 @@ bool LaunchPackedGemm(const DeviceMatrix& w, const DeviceActivations& x,
       static_cast<int>(rows), static_cast<int>(row_blocks),
       static_cast<int>(tok_blocks),
       static_cast<int>(std::min(sweep, tok_blocks)));
-  const hipError_t status = hipGetLastError();
-  if (status != hipSuccess)
-    throw std::runtime_error(std::string("PackedGemm: ") +
-                             hipGetErrorString(status));
+  CheckLaunch("PackedGemm");
   return true;
 }
 

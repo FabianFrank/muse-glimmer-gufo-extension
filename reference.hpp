@@ -14,6 +14,10 @@ struct ReferenceOptions {
   bool int8_activations{true};
   /// Round the global layers' keys and values to the trained INT4 grid.
   bool int4_global_kv{true};
+  /// Rounds queries, keys and values to binary16, as the GPU stores them.
+  bool half_attention{false};
+  /// Receives the residual rows after each layer, [layers][tokens * hidden].
+  std::vector<std::vector<float>>* residuals{nullptr};
 };
 
 /// Decodes row `row` of `matrix` to FP32.
