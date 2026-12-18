@@ -17,6 +17,23 @@ if(TARGET gufo_muse_glimmer)
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
 endif()
 
+# Device side.
+gufo_extension_target(
+  NAME gufo_muse_glimmer_hip
+  SOURCES
+  LINK_LIBRARIES gufo_muse_glimmer gufo_ext_runtime gufo_ext_core gufo_ext_hip
+)
+if(TARGET gufo_muse_glimmer_hip)
+  # A projection's rows must round the same at every batch width, so it keeps
+  # strict floating-point semantics.
+  gufo_extension_hip_sources(gufo_muse_glimmer_hip
+    SOURCES hip/packed_gemv.hip.cpp
+    OPTIONS -O3 -fno-fast-math -ffp-contract=off
+      -Wno-unused-command-line-argument)
+  target_include_directories(gufo_muse_glimmer_hip PUBLIC
+    "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
+endif()
+
 # The CPU oracle the GPU kernels are tested against; validation builds only.
 # It keeps its own optimization flags in every configuration, because it is
 # unusable without them.
@@ -52,6 +69,12 @@ endfunction()
 
 _muse_glimmer_test(config)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
+_muse_glimmer_test(packed_gemv
+  gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
+if(TARGET muse_glimmer_packed_gemv_test)
+  set_tests_properties(muse_glimmer.packed_gemv PROPERTIES
+    LABELS "muse_glimmer;hip;gpu;gfx1151")
+endif()
 
 # Prints the oracle's logits for given token ids; see tools/compare_llama.py.
 gufo_extension_target(

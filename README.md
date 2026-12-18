@@ -18,7 +18,8 @@ text runner.
 | Configuration, weight loading, directory probe | Done |
 | CPU reference, with the trained INT8 activation and INT4 KV rounding | Done |
 | Tokenizer, chat template, tool calls | Not started |
-| GPU kernels, sessions, prompt cache, serving | Not started |
+| GPU INT4 projection for decode (1 to 16 rows) | Done |
+| Prefill kernels, attention, sessions, prompt cache, serving | Not started |
 | DFlash2 drafting | Not started |
 | Images and video | Not started |
 
