@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Checks the real model through `gufo serve llm`.
+
+  check_serving.py --gufo BIN --model DIR --draft DIR {drafting,chat,cache}...
+
+drafting  replies with and without the drafter are identical; prints the speed
+chat      reasoning, tools, JSON schemas, budgets and parallel requests
+cache     a long prompt is reused from memory, and from disk after a restart
+
+Starts its own servers and stops only those.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+CODE = ("Write a Python class for an LRU cache with get, put and a size limit, "
+        "with docstrings and a few tests.")
+MATHS = ("Solve step by step: a train leaves at 9:40 at 84 km/h, another at "
+         "10:10 from the same station at 112 km/h. When and where does the "
+         "second catch the first?")
+PROSE = "Write a short story about a lighthouse keeper who finds a letter."
+DIRECT = {"chat_template_kwargs": {"enable_thinking": False}}
+
+failures = 0
+
+
+def check(name, passed, detail=""):
+    global failures
+    failures += not passed
+    print(f"{'ok  ' if passed else 'FAIL'} {name}" +
+          (f": {detail}" if detail and not passed else ""), flush=True)
+
+
+class Server:
+    def __init__(self, args, *options):
+        self.url = f"http://127.0.0.1:{args.port}"
+        self.log = tempfile.NamedTemporaryFile(
+            prefix="muse_server_", suffix=".log", delete=False)
+        self.process = subprocess.Popen(
+            [args.gufo, "serve", "llm", "--model", args.model, "--host",
+             "127.0.0.1", "--port", str(args.port), "--sessions", "2",
+             "--context", "65536", *options],
+            stdout=self.log, stderr=subprocess.STDOUT)
+
+    def __enter__(self):
+        while True:
+            if self.process.poll() is not None:
+                sys.exit(f"the server ended; see {self.log.name}")
+            try:
+                urllib.request.urlopen(self.url + "/v1/models", timeout=2)
+                return self
+            except (urllib.error.URLError, TimeoutError):
+                time.sleep(0.2)
+
+    def __exit__(self, *_):
+        self.process.terminate()
+        self.process.wait()
+
+    def ask(self, messages, **options):
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        body = {"messages": messages, "max_tokens": 600, "temperature": 0,
+                **options}
+        request = urllib.request.Request(
+            self.url + "/v1/chat/completions", json.dumps(body).encode(),
+            {"Content-Type": "application/json"})
+        try:
+            reply = json.load(urllib.request.urlopen(request, timeout=400))
+        except urllib.error.HTTPError as error:
+            sys.exit(f"{error.code}: {error.read().decode()[:600]}")
+        message = reply["choices"][0]["message"]
+        return {"message": message, "text": message.get("content") or "",
+                "thought": message.get("reasoning_content") or "",
+                "calls": message.get("tool_calls") or [],
+                "finish": reply["choices"][0]["finish_reason"],
+                "usage": reply["usage"]}
+
+    def together(self, *requests):
+        replies = [None] * len(requests)
+
+        def run(i, arguments):
+            replies[i] = self.ask(arguments[0], **arguments[1])
+
+        threads = [threading.Thread(target=run, args=item)
+                   for item in enumerate(requests)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return replies
+
+
+def drafter(args):
+    return "--speculative", "dflash2", "--dflash-model", args.draft
+
+
+def schema(properties):
+    return {"type": "json_schema", "json_schema": {
+        "name": "reply", "strict": True, "schema": {
+            "type": "object", "properties": properties,
+            "required": list(properties), "additionalProperties": False}}}
+
+
+def drafting(args):
+    sampled = {"temperature": 0.8, "top_p": 0.95, "seed": 42}
+    person = {"type": "object", "properties": {"name": {"type": "string"},
+                                               "age": {"type": "integer"}},
+              "required": ["name", "age"], "additionalProperties": False}
+    requests = {}
+    for name, prompt in ("code", CODE), ("maths", MATHS), ("prose", PROSE):
+        requests[f"{name}, greedy"] = prompt, DIRECT
+        requests[f"{name}, sampled"] = prompt, {**DIRECT, **sampled}
+    requests["reasoning"] = MATHS, {"reasoning_effort": "low"}
+    requests["JSON schema"] = "Give me five fictional people.", {
+        **DIRECT, "response_format": schema(
+            {"people": {"type": "array", "items": person}})}
+    runs = []
+    for options in drafter(args), ():
+        with Server(args, *options) as server:
+            server.ask("Hi", max_tokens=8)
+            run = {name: server.ask(prompt, **{"max_tokens": 400, **more})
+                   for name, (prompt, more) in requests.items()}
+            beside = server.together(*(
+                (prompt, {"max_tokens": 400, **DIRECT})
+                for prompt in (CODE, PROSE)))
+            run["code beside prose"], run["prose beside code"] = beside
+            runs.append(run)
+    for name, plain in runs[1].items():
+        drafted = runs[0][name]
+        speeds = [r["usage"]["completion_tokens_per_second"]
+                  for r in (plain, drafted)]
+        check(f"{name}: {speeds[0]:.1f} tok/s plain, {speeds[1]:.1f} drafted",
+              (plain["text"], plain["thought"]) ==
+              (drafted["text"], drafted["thought"]), "the replies differ")
+
+
+def chat(args):
+    low = {"reasoning_effort": "low"}
+    capital = ("What is the capital of Italy, and which river crosses it? "
+               "One sentence.")
+    weather = "What's the weather in Forlì and in Oslo?"
+    tools = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Current weather of a city",
+        "parameters": {"type": "object",
+                       "properties": {"city": {"type": "string"},
+                                      "days": {"type": "integer"}},
+                       "required": ["city"]}}}]
+    with Server(args, *drafter(args)) as server:
+        r = server.ask(capital, **low)
+        check("reasoning, then an answer", r["thought"] and "Rome" in r["text"], r)
+        r = server.ask(capital, **DIRECT)
+        check("no reasoning", not r["thought"] and "Rome" in r["text"], r)
+        r = server.ask([{"role": "user", "content": capital}, r["message"],
+                        {"role": "user", "content": "And of France?"}], **low)
+        check("second turn", "Paris" in r["text"], r)
+        r = server.ask(weather, tools=tools, **low)
+        cities = {json.loads(c["function"]["arguments"])["city"]
+                  for c in r["calls"]}
+        check("two tool calls", r["finish"] == "tool_calls" and
+              cities == {"Forlì", "Oslo"}, r)
+        results = [{"role": "tool", "tool_call_id": c["id"],
+                    "content": "18 C, sunny"} for c in r["calls"]]
+        r = server.ask([{"role": "user", "content": weather}, r["message"],
+                        *results], tools=tools, **low)
+        check("answer from tool results", "18" in r["text"], r)
+        r = server.ask("Hello!", tools=tools, tool_choice="required", **low)
+        check("required tool call", len(r["calls"]) > 0, r)
+        r = server.ask("Give me a fictional person.", response_format=schema(
+            {"name": {"type": "string"}, "age": {"type": "integer"}}), **low)
+        check("JSON schema", json.loads(r["text"]).keys() == {"name", "age"}, r)
+        r = server.ask("How many primes are below 60? Think carefully.",
+                       thinking_budget_tokens=20)
+        used = r["usage"]["completion_tokens_details"]["reasoning_tokens"]
+        check("reasoning budget", used <= 20 and r["text"], r)
+        a, b = server.together((capital, low), ("List three fruits.", low))
+        check("two at once", "Rome" in a["text"] and b["text"], (a, b))
+
+
+def cache(args):
+    colors = "red", "blue", "green", "amber"
+    lines = [f"Record {i}: the {colors[i % 4]} crate number {i * 37 % 1009} "
+             f"went to bay {i % 23}." for i in range(900)]
+    lines[411] = "Record 411: the secret password is 'walnut-72'."
+    question = [{"role": "user", "content": "\n".join(lines) + "\n\nWhat is the "
+                 "secret password? Answer with the password only."}]
+    low = {"reasoning_effort": "low"}
+
+    def verify(name, reply, answer, reuse):
+        usage = reply["usage"]
+        source = usage["gufo"]["component_cache"]["reuse"]
+        check(f"{name}: {usage['cached_tokens']} of {usage['prompt_tokens']} "
+              f"tokens reused", answer in reply["text"] and source in reuse,
+              (reply["text"], source))
+
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+        options = *drafter(args), "--cache-disk", directory
+        with Server(args, *options) as server:
+            first = server.ask(question, **low)
+            verify("long prompt", first, "walnut-72", ("none",))
+            verify("second turn", server.ask(
+                [*question, first["message"],
+                 {"role": "user", "content": "Which record was it? Number only."}],
+                **low), "411", ("live", "ram"))
+            verify("same prompt again", server.ask(question, **low),
+                   "walnut-72", ("live", "ram"))
+        with Server(args, *options) as server:
+            verify("after a restart", server.ask(question, **low), "walnut-72",
+                   ("disk",))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--gufo", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--draft", required=True)
+    parser.add_argument("--port", type=int, default=18431)
+    checks = {"drafting": drafting, "chat": chat, "cache": cache}
+    parser.add_argument("checks", nargs="+", choices=checks)
+    args = parser.parse_args()
+    for name in args.checks:
+        checks[name](args)
+    sys.exit(failures != 0)
+
+
+if __name__ == "__main__":
+    main()
