@@ -12,3 +12,5 @@
   addressed messages into reasoning, answers and tool calls.
 - Serve the model: sessions, batched decode, prompt reuse from memory and disk,
   output grammars and reasoning budgets.
+- Draft with DFlash2, with the same output as without.
+- Keep what unused cache slots hold from changing the last bit of attention.

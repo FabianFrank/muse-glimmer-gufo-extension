@@ -11,8 +11,8 @@ Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 ## Status
 
 **In development.** Text generation works: chat, tool calls, JSON schemas,
-reasoning effort and budgets, prompt reuse from memory or disk, and up to eight
-requests decoding together. Drafting and images are missing.
+reasoning effort and budgets, prompt reuse from memory or disk, up to eight
+requests decoding together, and DFlash2 drafting. Images are missing.
 
 | Part | State |
 | --- | --- |
@@ -23,7 +23,7 @@ requests decoding together. Drafting and images are missing.
 | GPU INT4 projection for prefill | Done |
 | GPU forward pass (prefill, decode, verification batches) | Done |
 | Sessions, prompt cache, serving | Done |
-| DFlash2 drafting | Not started |
+| DFlash2 drafting | Done |
 | Images and video | Not started |
 
 ## Use
@@ -41,7 +41,34 @@ gufo serve llm --model /path/to/Muse-Glimmer-1.5-30B-INT4 --context 65536
 - With tools, automatic choice and parallel calls allowed, calls are not
   constrained by a grammar. `tool_choice: required` and
   `parallel_tool_calls: false` are.
-- `--cache-disk` hashes the weights at startup, which takes a few seconds.
+- `--cache-disk` hashes the weights at startup. With the files already in
+  memory that takes about 7 seconds.
+
+### Drafting
+
+```sh
+gufo serve llm --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --speculative dflash2 --dflash-model /path/to/Muse-Glimmer-1.5-30B-INT4-assistant
+```
+
+The drafter proposes up to 15 tokens after each one, and the model verifies as
+many as are likely to pay off. A request whose drafts do not pay for themselves
+stops drafting for a while. Up to four requests draft together.
+
+Drafting does not change the output: each token is the one the request's own
+sampler selects from the model's logits, greedy or seeded. Through the server,
+400 tokens per reply, December 19, 2026:
+
+| Reply | Plain | Greedy, drafted | Temperature 0.8, drafted |
+| --- | ---: | ---: | ---: |
+| Code | 14.9 tok/s | 53.5 tok/s | 48.2 tok/s |
+| Maths | 14.9 tok/s | 52.0 tok/s | 41.7 tok/s |
+| Prose | 14.9 tok/s | 21.9 tok/s | 19.4 tok/s |
+
+These are one prompt each. All of these replies, one with reasoning, one with a
+JSON schema and two decoded side by side were identical with and without the
+drafter. `muse_glimmer_draft_probe` measures the drafter's accuracy and speed
+and checks that verification is exact.
 
 ## Reference check
 
