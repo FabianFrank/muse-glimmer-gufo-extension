@@ -10,13 +10,15 @@
 #include <vector>
 
 #include "hip/device_model.hpp"
+#include "hip/draft_model.hpp"
+#include "hip/drafter.hpp"
 #include "hip/executor.hpp"
 #include "weights.hpp"
 
 namespace gufo::models::muse_glimmer {
 
 /// Told before a session overwrites positions [first, end) of its cache, while
-/// the old ones can still be read.
+/// the old ones can still be read. `end` may pass the context's end.
 class WriteHook {
 public:
   virtual ~WriteHook() = default;
@@ -45,9 +47,16 @@ struct EngineOptions {
 class Engine {
 public:
   static constexpr std::uint32_t kMaxBatch = 8;
+  /// Most tokens of one Verify, and the most drafts of one session in it.
+  static constexpr std::uint32_t kMaxVerifyRows = rocm::kMaxGemvRows;
+  static constexpr std::uint32_t kMaxDrafts = rocm::kDraftBlock - 1;
+  /// Most sessions of one Draft.
+  static constexpr std::uint32_t kMaxDraftSessions = 4;
 
-  /// Throws std::runtime_error when device memory runs out.
-  Engine(std::unique_ptr<rocm::DeviceModel> model, EngineOptions options);
+  /// `draft` may be null. Throws std::runtime_error when device memory runs
+  /// out.
+  Engine(std::unique_ptr<rocm::DeviceModel> model,
+         std::unique_ptr<rocm::DraftModel> draft, EngineOptions options);
 
   [[nodiscard]] std::unique_ptr<Session> NewSession() const;
 
@@ -69,9 +78,40 @@ public:
   void Decode(std::span<Session* const> sessions,
               std::span<const std::int32_t> tokens);
 
+  struct Sequence {
+    Session* session;
+    std::span<const std::int32_t> tokens;
+  };
+  /// Evaluates each session's next tokens, kMaxVerifyRows in all, and leaves
+  /// the sessions where they were. Each row's logits are exactly those of
+  /// decoding the tokens one at a time.
+  void Verify(std::span<const Sequence> sequences);
+  /// Logits after token `row` of the last Verify, counting through all
+  /// sequences.
+  [[nodiscard]] std::span<const float> VerifiedLogits(std::size_t row) const;
+  /// Moves a session past the verified token of `row`, its next one.
+  void Accept(Session& session, std::size_t row) const;
+
+  [[nodiscard]] bool has_drafter() const { return drafter_ != nullptr; }
+  struct DraftRequest {
+    Session* session;
+    std::int32_t anchor;  ///< The token that comes next.
+  };
+  /// Drafts after each session's anchor; see Lattice.
+  void Draft(std::span<const DraftRequest> requests);
+  [[nodiscard]] rocm::DraftLattice Lattice(std::size_t request) const {
+    return drafter_->Lattice(request);
+  }
+
   [[nodiscard]] const Config& config() const { return model_->config; }
   [[nodiscard]] const EngineOptions& options() const { return options_; }
-  [[nodiscard]] std::size_t WeightBytes() const { return model_->bytes; }
+  /// Null without a drafter.
+  [[nodiscard]] const DraftConfig* draft_config() const {
+    return draft_ ? &draft_->config : nullptr;
+  }
+  [[nodiscard]] std::size_t WeightBytes() const {
+    return model_->bytes + (draft_ ? draft_->bytes : 0);
+  }
   [[nodiscard]] std::size_t SessionBytes() const {
     return prefill_.CacheBytes(options_.max_context);
   }
@@ -83,8 +123,10 @@ private:
   static void Announce(Session& session, std::uint32_t rows);
 
   std::unique_ptr<rocm::DeviceModel> model_;
+  std::unique_ptr<rocm::DraftModel> draft_;
   EngineOptions options_;
   rocm::Executor prefill_, decode_;
+  std::unique_ptr<rocm::Drafter> drafter_;
   std::vector<float> rows_;
 };
 

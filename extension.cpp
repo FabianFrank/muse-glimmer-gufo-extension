@@ -20,5 +20,9 @@ void muse_glimmer_provider_register(gufo::ext::Registry& registry) {
 #if defined(MUSE_GLIMMER_HIP)
       .create = &gufo::models::muse_glimmer::CreateMuseGlimmerRunner,
 #endif
+      .speculative_defaults = {{.backend = "dflash2",
+                                .max_draft_tokens = 15,
+                                .min_draft_tokens = 1,
+                                .draft_policy = "adaptive"}},
   });
 }

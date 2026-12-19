@@ -105,8 +105,10 @@ std::uint32_t Executor::RingRows(std::uint32_t max_context) const {
   const std::uint32_t window =
       std::max(model_.config.sliding_window,
                draft_ != nullptr ? draft_->config.sliding_window : 0);
+  // A draft block may reach past the context's end.
+  const std::uint32_t end = max_context + (draft_ != nullptr ? kDraftBlock : 0);
   return std::min(
-      RoundUp(max_context, kKeyTile),
+      RoundUp(end, kKeyTile),
       RoundUp(window + max_rows_ + std::max(max_rows_, kCheckpointRows),
               kKeyTile));
 }

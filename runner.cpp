@@ -19,6 +19,8 @@
 
 #include "cache_adapter.hpp"
 #include "chat_template.hpp"
+#include "draft_policy.hpp"
+#include "draft_weights.hpp"
 #include "engine.hpp"
 #include "output_stream.hpp"
 #include "tokenizer.hpp"
@@ -76,6 +78,7 @@ public:
   std::shared_ptr<const ReplyContext> reply;
   OutputStream stream;
   ThoughtBudget budget;
+  DraftBackoff backoff;
 
 private:
   CacheSlot& slot_;
@@ -130,6 +133,12 @@ public:
     out.capabilities.in_pass_checkpoint = true;
     out.capabilities.max_in_pass_checkpoints = kMaxInPassCheckpoints;
     out.capabilities.prefill_rollback = true;
+    if (engine_->has_drafter()) {
+      out.capabilities.multi_token_decode = true;
+      out.capabilities.batched_multi_token_decode = true;
+      out.capabilities.batched_multi_token_decode_max_width =
+          Engine::kMaxDraftSessions;
+    }
     sampling::TextSamplingValues values;  // generation_config.json
     values.temperature = 1.0F;
     values.top_p = 0.95F;
@@ -251,6 +260,7 @@ public:
     s.stream = s.reply ? OutputStream(s.reply->in_answer, s.reply->tools)
                        : OutputStream();
     s.budget = {};
+    s.backoff = {};
   }
 
   // State.
@@ -402,6 +412,39 @@ public:
       }
     }
   }
+  [[nodiscard]] ext::TextDecodeStep DecodeStep(
+      ext::TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    if (!engine_->has_drafter() || max_tokens == 0)
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    const ext::TextRunnerDecode decode{
+        .state = state, .max_tokens = max_tokens, .sampler = sampler};
+    return std::move(DraftAndVerify(std::span(&decode, 1)).front());
+  }
+  [[nodiscard]] std::vector<ext::TextDecodeStep> DecodeBatch(
+      std::span<const ext::TextRunnerDecode> decodes) const override {
+    if (!engine_->has_drafter())
+      return TextModelRunner::DecodeBatch(decodes);
+    std::vector<ext::TextDecodeStep> out;
+    while (!decodes.empty()) {
+      const auto some = decodes.first(
+          std::min<std::size_t>(decodes.size(), Engine::kMaxDraftSessions));
+      decodes = decodes.subspan(some.size());
+      try {
+        for (auto& step : DraftAndVerify(some)) {
+          if (some.size() > 1)
+            step.execution_plan = {.kind = ext::TextExecutionPlanKind::kBatched,
+                                   .physical_width = some.size()};
+          out.push_back(std::move(step));
+        }
+      } catch (...) {
+        // Device work failed: none of these sessions can go on.
+        for (std::size_t i = 0; i < some.size(); ++i)
+          out.emplace_back().failure = std::current_exception();
+      }
+    }
+    return out;
+  }
   [[nodiscard]] std::string HeldText(
       const ext::TextRunnerState& state,
       std::optional<Token> unadvanced) const override {
@@ -504,6 +547,151 @@ private:
     return budget.forced.front();
   }
 
+  /// One step of up to kMaxDraftSessions requests. Each emits the token its
+  /// logits select, drafts after it, and keeps the drafts its own sampler
+  /// selects from the verified logits: the tokens and draws of plain decoding.
+  std::vector<ext::TextDecodeStep> DraftAndVerify(
+      std::span<const ext::TextRunnerDecode> decodes) const {
+    struct Lane {
+      State* state;
+      const ext::TextRunnerDecode* decode;
+      ext::TextDecodeStep* step;
+      sampling::SamplerState sampler;  ///< Past the step's tokens.
+      std::vector<std::int32_t> tokens;
+      DraftChain chain;
+      std::size_t drafted{0};
+    };
+    std::vector<ext::TextDecodeStep> steps(decodes.size());
+    std::vector<Lane> lanes;
+    lanes.reserve(decodes.size());
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      const auto& decode = decodes[i];
+      try {
+        auto selection = SelectNext(decode.state, decode.sampler);
+        if (selection.stop) {
+          steps[i].stop = true;
+          steps[i].terminal_logprobs = std::move(selection.logprobs);
+          continue;
+        }
+        lanes.push_back({.state = &Get(decode.state.get()),
+                         .decode = &decode,
+                         .step = &steps[i],
+                         .sampler = decode.sampler.get(),
+                         .tokens = {static_cast<std::int32_t>(selection.token)},
+                         .chain = {}});
+        lanes.back().sampler.Accept(selection.token);
+        steps[i].selections.push_back(std::move(selection));
+      } catch (...) {
+        steps[i].failure = std::current_exception();
+      }
+    }
+    if (lanes.empty())
+      return steps;
+
+    // Draft.
+    std::vector<Lane*> drafting;
+    std::vector<Engine::DraftRequest> requests;
+    for (Lane& lane : lanes) {
+      const Session& session = lane.state->session();
+      if (lane.decode->max_tokens > 1 &&
+          session.position + 1 < engine_->options().max_context &&
+          lane.state->backoff.Draft()) {
+        drafting.push_back(&lane);
+        requests.push_back({&lane.state->session(), lane.tokens.front()});
+      }
+    }
+    if (!requests.empty()) {
+      engine_->Draft(requests);
+      std::vector<DraftChain> chains;
+      for (std::size_t i = 0; i < drafting.size(); ++i) {
+        const Lane& lane = *drafting[i];
+        const auto lattice = engine_->Lattice(i);
+        constexpr std::size_t k = rocm::kCandidates;
+        const std::size_t drafts = std::min<std::size_t>(
+            {Engine::kMaxDrafts, lane.decode->max_tokens - 1,
+             engine_->options().max_context - lane.state->session().position -
+                 1});
+        chains.push_back(WalkLattice({lattice.candidates, drafts * k},
+                                     {lattice.scores, drafts * k * k}, drafts,
+                                     k, lane.sampler));
+      }
+      const bool sampled = std::ranges::any_of(drafting, [](const Lane* lane) {
+        return lane->sampler.config().temperature > 0.0F;
+      });
+      const auto widths =
+          ChooseWidths(chains, calibration_[sampled ? 1 : 0],
+                       Engine::kMaxVerifyRows - (lanes.size() - chains.size()));
+      for (std::size_t i = 0; i < drafting.size(); ++i) {
+        Lane& lane = *drafting[i];
+        lane.chain = std::move(chains[i]);
+        lane.drafted = widths[i];
+        lane.tokens.insert(
+            lane.tokens.end(), lane.chain.tokens.begin(),
+            lane.chain.tokens.begin() + static_cast<std::ptrdiff_t>(widths[i]));
+      }
+    }
+
+    // Verify.
+    std::vector<Engine::Sequence> sequences;
+    std::size_t rows = 0;
+    for (const Lane& lane : lanes) {
+      sequences.push_back({&lane.state->session(), lane.tokens});
+      rows += lane.tokens.size();
+    }
+    engine_->Verify(sequences);
+    std::size_t row = 0;
+    for (Lane& lane : lanes) {
+      try {
+        KeepVerified(*lane.state, row, lane.tokens, lane.sampler, *lane.step);
+        lane.decode->sampler.get().CopyDrawStateFrom(lane.sampler);
+      } catch (...) {
+        lane.step->failure = std::current_exception();
+      }
+      row += lane.tokens.size();
+      const std::size_t kept = lane.step->selections.size();
+      if (!lane.chain.tokens.empty())
+        lane.state->backoff.Observe(kept, drafting.size(), rows);
+      if (lane.drafted == 0)
+        continue;
+      lane.step->draft_rounds = 1;
+      lane.step->draft_tokens = lane.drafted;
+      lane.step->draft_accepted_tokens = kept - 1;
+      auto& calibration =
+          calibration_[lane.sampler.config().temperature > 0.0F ? 1 : 0];
+      for (std::size_t i = 0; i < std::min(lane.drafted, kept); ++i)
+        calibration.Observe(lane.chain.confidence[i], i + 1 < kept);
+    }
+    return steps;
+  }
+
+  /// Moves the session past tokens[0], which `step` holds, and past each draft
+  /// after it that is what the sampler selects there.
+  void KeepVerified(State& state, std::size_t row,
+                    std::span<const std::int32_t> tokens,
+                    sampling::SamplerState& sampler,
+                    ext::TextDecodeStep& step) const {
+    for (std::size_t i = 0;; ++i) {
+      engine_->Accept(state.session(), row + i);
+      Commit(state, static_cast<TokenId>(tokens[i]));
+      if (i + 1 == tokens.size())
+        return;
+      const auto draws = sampler.SaveDrawState();
+      auto selection = SelectNext(state, sampler);
+      if (selection.stop) {
+        step.stop = true;
+        step.terminal_logprobs = std::move(selection.logprobs);
+        return;
+      }
+      if (static_cast<std::int32_t>(selection.token) != tokens[i + 1]) {
+        // The next step selects it again, with the same draw.
+        sampler.RestoreDrawState(draws);
+        return;
+      }
+      sampler.Accept(selection.token);
+      step.selections.push_back(std::move(selection));
+    }
+  }
+
   static hip::ComponentCacheHooks Hooks() {
     hip::ComponentCacheHooks out;
     out.host_ceiling = [] { return ext::HostSnapshotCeilingBytes(); };
@@ -528,6 +716,10 @@ private:
   bool durable_;
   TokenId start_, message_, eom_, eot_, end_of_text_;
   std::vector<TokenId> close_thought_, close_into_answer_;
+  /// Greedy and sampled drafts, learned across requests. The host runs decode
+  /// steps one at a time.
+  mutable DraftCalibration calibration_[2] = {DraftCalibration(false),
+                                              DraftCalibration(true)};
 };
 
 /// Everything a checkpoint's meaning depends on. Without `artifact` it names
@@ -542,15 +734,19 @@ cache::Identity Identity(const Engine& engine, const std::string& artifact) {
     text << "sha256:" << artifact;
   text << "\ncontext=" << engine.options().max_context
        << "\npass_rows=" << engine.options().pass_rows
-       << "\nring_rows=" << engine.RingRows() << "\n";
+       << "\nring_rows=" << engine.RingRows()
+       << "\ndrafter=" << (engine.has_drafter() ? "dflash2" : "none") << "\n";
   const std::string out = text.str();
   return {out.begin(), out.end()};
 }
 
 /// Hash of the configuration, tokenizer and weights.
 std::string Fingerprint(const std::filesystem::path& directory) {
-  std::set<std::filesystem::path> files{directory / "config.json",
-                                        directory / "tokenizer.json"};
+  std::set<std::filesystem::path> files;
+  for (const char* name : {"config.json", "tokenizer.json"}) {
+    if (std::filesystem::exists(directory / name))
+      files.insert(directory / name);
+  }
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
     if (entry.path().extension() == ".safetensors")
       files.insert(entry.path());
@@ -572,8 +768,12 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
     return nullptr;
   };
   try {
-    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
-      return fail("speculative decoding is not supported yet");
+    const auto& speculative = options.speculative;
+    const bool drafts =
+        speculative.backend == ext::TextSpeculativeBackend::kDFlash;
+    if (!drafts &&
+        speculative.backend != ext::TextSpeculativeBackend::kDisabled)
+      return fail("only dflash2 drafting is supported");
     if (!options.vision_model_path.empty())
       return fail("images are not supported yet");
     std::string why;
@@ -595,15 +795,35 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
                   std::to_string(config.context_length) + " tokens");
     const bool durable = !options.disk_cache.directory.empty();
     std::string artifact;
-    if (durable)
-      artifact = options.disk_cache.model_artifact_fingerprint.empty()
+    if (durable) {
+      const auto& given = options.disk_cache;
+      artifact = given.model_artifact_fingerprint.empty()
                      ? Fingerprint(options.model_path)
-                     : options.disk_cache.model_artifact_fingerprint;
+                     : given.model_artifact_fingerprint;
+      if (drafts)
+        artifact += "+" + (given.draft_model_artifact_fingerprint.empty()
+                               ? Fingerprint(speculative.draft_model_path)
+                               : given.draft_model_artifact_fingerprint);
+    }
+    std::unique_ptr<DraftWeights> draft_weights;
+    if (drafts) {
+      draft_weights =
+          DraftWeights::Open(speculative.draft_model_path, config, &why);
+      if (!draft_weights)
+        return fail(why);
+    }
     auto model = rocm::DeviceModel::Upload(*weights, &why);
     if (!model)
       return fail(why);
-    auto engine = std::make_shared<Engine>(
-        std::move(model), EngineOptions{.max_context = context});
+    std::unique_ptr<rocm::DraftModel> draft;
+    if (drafts) {
+      draft = rocm::DraftModel::Upload(*draft_weights, &why);
+      if (!draft)
+        return fail(why);
+    }
+    auto engine =
+        std::make_shared<Engine>(std::move(model), std::move(draft),
+                                 EngineOptions{.max_context = context});
     auto identity = Identity(*engine, artifact);
     return std::make_shared<Runner>(std::move(engine), std::move(tokenizer),
                                     std::move(identity), durable);

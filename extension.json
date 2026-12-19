@@ -13,8 +13,19 @@
       "capability": "text_generation",
       "keys": ["safetensors:muse_glimmer"],
       "model_ids": ["Muse-Glimmer-1.5-30B-INT4"],
+      "speculative": ["dflash2"],
       "target": "gufo_muse_glimmer",
-      "entry": "muse_glimmer_provider_register"
+      "entry": "muse_glimmer_provider_register",
+      "serving": {"draft_options": {"dflash2": "--dflash-model"}}
+    }
+  ],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": ["serve", "bench", "prompt"],
+      "providers": ["muse-glimmer"],
+      "help": "DFlash2 draft model path for speculative decoding"
     }
   ],
   "targets": {
@@ -23,6 +34,7 @@
     "gufo_muse_glimmer_hip":        {"requires": ["hip"]},
     "gufo_muse_glimmer_reference":  {"requires": ["testing"]},
     "muse_glimmer_chat_template_test": {"requires": ["testing"], "role": "test"},
+    "muse_glimmer_draft_policy_test": {"requires": ["testing"], "role": "test"},
     "muse_glimmer_output_stream_test": {"requires": ["testing"], "role": "test"},
     "muse_glimmer_tokenizer_test":  {"requires": ["testing"], "role": "test"},
     "muse_glimmer_config_test":     {"requires": ["testing"], "role": "test"},

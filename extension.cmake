@@ -6,6 +6,7 @@ gufo_extension_target(
   SOURCES
     chat_template.cpp
     config.cpp
+    draft_policy.cpp
     draft_weights.cpp
     output_stream.cpp
     pretokenizer.cpp
@@ -93,6 +94,7 @@ endfunction()
 
 _muse_glimmer_test(chat_template)
 _muse_glimmer_test(config)
+_muse_glimmer_test(draft_policy)
 _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)

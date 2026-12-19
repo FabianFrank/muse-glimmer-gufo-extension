@@ -17,6 +17,7 @@ constexpr cache::ComponentId kGlobal{1};
 constexpr cache::ComponentId kSliding{2};
 constexpr cache::ComponentId kLogits{3};
 constexpr cache::ComponentId kMetadata{4};
+constexpr cache::ComponentId kDraft{5};  ///< Only with a drafter.
 constexpr Rows kGlobalChunk = 64;
 
 void Check(hipError_t status) {
@@ -120,18 +121,24 @@ void CacheSlot::BeforeWrite(std::uint32_t first, std::uint32_t end) {
   if (!IsValid())
     throw std::logic_error("muse_glimmer: the slot is not ready");
   const Rows ring = adapter_.engine_->RingRows();
-  guard_.BeforeOverwrite(kGlobal, first, end);
-  guard_.BeforeOverwrite(kSliding, first, end);
-  // Positions one ring earlier lose their place.
-  if (end > ring)
-    guard_.BeforeOverwrite(kSliding, first > ring ? first - ring : 0,
-                           end - ring);
+  const Rows all = adapter_.engine_->options().max_context;
+  for (const auto& component : adapter_.components_) {
+    if (!cache::HasRows(component.kind))
+      continue;
+    guard_.BeforeOverwrite(component.id, first, std::min<Rows>(end, all));
+    // Positions one ring earlier lose their place.
+    if (component.kind == ComponentKind::kWindowRows && end > ring)
+      guard_.BeforeOverwrite(component.id, first > ring ? first - ring : 0,
+                             end - ring);
+  }
 }
 
 void CacheSlot::Release() noexcept {
   const Rows all = adapter_.engine_->options().max_context;
-  guard_.BeforeRelease(kGlobal, 0, all);
-  guard_.BeforeRelease(kSliding, 0, all);
+  for (const auto& component : adapter_.components_) {
+    if (cache::HasRows(component.kind))
+      guard_.BeforeRelease(component.id, 0, all);
+  }
 }
 
 CacheAdapter::CacheAdapter(std::shared_ptr<Engine> engine,
@@ -168,6 +175,14 @@ CacheAdapter::CacheAdapter(std::shared_ptr<Engine> engine,
        .kind = ComponentKind::kPrivateState,
        .state_bytes = sizeof(CacheSlot::Metadata)},
   };
+  if (const DraftConfig* draft = engine_->draft_config())
+    components_.push_back({.id = kDraft,
+                           .layout_version = 1,
+                           .kind = ComponentKind::kWindowRows,
+                           .row_bytes = std::size_t{draft->num_layers} * 2 *
+                                        draft->KvDim() * sizeof(std::uint16_t),
+                           .rows_per_chunk = rocm::kCheckpointRows,
+                           .window_rows = draft->sliding_window});
 }
 
 CacheSlot& CacheAdapter::As(const cache::Slot& slot) const {
@@ -195,6 +210,12 @@ rocm::StateRows CacheAdapter::Rows(const Session& session,
                                    cache::ComponentId id) const {
   const Config& c = engine_->config();
   rocm::StateRows out{};
+  if (id == kDraft) {
+    out.kv_heads = engine_->draft_config()->num_kv_heads;
+    for (const rocm::KvView& view : session.cache->draft)
+      out.layers[out.count++] = view;
+    return out;
+  }
   out.kv_heads = c.num_kv_heads;
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     if (c.IsSliding(i) == (id == kSliding))
@@ -296,7 +317,7 @@ cache::Completion CacheAdapter::CopyRowsOut(const cache::Slot& slot,
   const auto& component = Component(id);
   const cache::Rows ring = engine_->RingRows();
   const cache::Rows oldest =
-      id == kSliding && session.written > ring ? session.written - ring : 0;
+      id != kGlobal && session.written > ring ? session.written - ring : 0;
   if (!cache::HasRows(component.kind) || first > end ||
       end > session.position || (first < end && first < oldest) ||
       out.size() != (end - first) * component.row_bytes)
@@ -323,8 +344,10 @@ void CacheAdapter::BeginRestore(
       !std::ranges::is_permutation(positions, expected))
     throw std::invalid_argument("inconsistent restore positions");
   const cache::Rows all = engine_->options().max_context;
-  s.guard_.BeforeOverwrite(kGlobal, 0, all);
-  s.guard_.BeforeOverwrite(kSliding, 0, all);
+  for (const auto& component : components_) {
+    if (cache::HasRows(component.kind))
+      s.guard_.BeforeOverwrite(component.id, 0, all);
+  }
   s.expected_ = std::move(expected);
   s.loaded_.assign(components_.size(), {});
   s.metadata_ = {};

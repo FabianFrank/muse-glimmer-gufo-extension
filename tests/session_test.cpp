@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstring>
 #include <gufo/ext/transfer_pool.hpp>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache_adapter.hpp"
@@ -116,19 +118,21 @@ private:
   gufo::hip::TransferPool pool_;
 };
 
-}  // namespace
-
-int main() {
-  int devices = 0;
-  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
-    return 77;
-  const test::TinyModel files;
+void Run(const test::TinyModel& files, const test::TinyDraft* draft_files) {
   std::string error;
   const auto weights = ModelWeights::Open(files.path, &error);
   CHECK(weights);
   constexpr std::uint32_t kPass = 40;
+  std::unique_ptr<rocm::DraftModel> draft;
+  if (draft_files != nullptr) {
+    const auto draft_weights =
+        DraftWeights::Open(draft_files->path, weights->config, &error);
+    CHECK(draft_weights);
+    draft = rocm::DraftModel::Upload(*draft_weights, &error);
+    CHECK(draft);
+  }
   const auto engine = std::make_shared<Engine>(
-      rocm::DeviceModel::Upload(*weights, &error),
+      rocm::DeviceModel::Upload(*weights, &error), std::move(draft),
       EngineOptions{.max_context = 640, .pass_rows = kPass});
   CacheAdapter adapter(engine, {1}, false);
   Guard guard;
@@ -262,5 +266,66 @@ int main() {
   for (std::size_t i = 0; i < batch.size(); ++i)
     CHECK(batch[i]->logits == alone[i]);
   CHECK(guard.writes > 0);
+
+  // Verifying several tokens equals decoding them, and drafting and rejected
+  // tokens leave no trace.
+  const auto lattice = [&](cache::Slot& slot) {
+    Session& s = session(slot);
+    const Engine::DraftRequest request{&s, tokens[s.position]};
+    engine->Draft(std::span(&request, 1));
+    const auto out = engine->Lattice(0);
+    constexpr std::size_t k = rocm::kCandidates;
+    return std::vector<float>(out.scores,
+                              out.scores + Engine::kMaxDrafts * k * k);
+  };
+  CHECK(adapter.Invalidate(*source));
+  prefill(*source, 211);
+  const auto start = copies.Capture(*source, 64, true);
+  const auto one_by_one = decode(*source, 24);
+  const auto drafted =
+      engine->has_drafter() ? lattice(*source) : std::vector<float>{};
+  copies.Restore(*target, start, 64);
+  std::vector<float> verified;
+  while (verified.size() < one_by_one.size()) {
+    Session& s = session(*target);
+    if (engine->has_drafter())
+      (void)lattice(*target);
+    std::vector<std::int32_t> some(tokens.begin() + s.position,
+                                   tokens.begin() + s.position + 5);
+    for (std::size_t i = 3; i < 5; ++i)
+      some[i] = (some[i] + 1) % 16;  // not what comes next
+    const Engine::Sequence sequence{&s, some};
+    engine->Verify(std::span(&sequence, 1));
+    for (std::size_t i = 0; i < 3; ++i) {
+      engine->Accept(s, i);
+      verified.insert(verified.end(), s.logits.begin(), s.logits.end());
+    }
+  }
+  CHECK(verified == one_by_one);
+  if (engine->has_drafter()) {
+    CHECK(lattice(*target) == drafted);
+    // Up to the last position, where a block passes the context's end.
+    CHECK(adapter.Invalidate(*target));
+    tokens.resize(640, 3);
+    prefill(*target, 639);
+    const auto last = lattice(*target);
+    CHECK(std::ranges::all_of(last, [](float x) { return std::isfinite(x); }));
+    const auto end = copies.Capture(*target, 64, true);
+    CHECK(adapter.Invalidate(*source));
+    copies.Restore(*source, end, 64);
+    CHECK(lattice(*source) == last);
+  }
+}
+
+}  // namespace
+
+int main() {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
+    return 77;
+  const test::TinyModel files;
+  const test::TinyDraft draft_files;
+  Run(files, nullptr);
+  Run(files, &draft_files);
   return 0;
 }

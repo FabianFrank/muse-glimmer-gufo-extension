@@ -1,0 +1,161 @@
+#include "draft_policy.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <utility>
+
+namespace gufo::models::muse_glimmer {
+namespace {
+
+/// Milliseconds of a forward by rows and of a draft block per session, on a
+/// Radeon 8060S at short depth (draft_probe bench).
+constexpr std::array<double, 17> kForwardMs{
+    0.0,  69.1, 70.3, 69.6,  70.3,  70.8,  72.8,  73.6, 77.0,
+    83.5, 90.0, 96.2, 105.4, 111.3, 121.9, 129.2, 140.2};
+constexpr double kDraftMs = 25.0;
+
+double ForwardMs(std::size_t rows) {
+  return kForwardMs[std::min(rows, kForwardMs.size() - 1)];
+}
+
+}  // namespace
+
+DraftChain WalkLattice(std::span<const std::int32_t> candidates,
+                       std::span<const float> scores, std::size_t drafts,
+                       std::size_t top_k,
+                       const sampling::SamplerState& sampler) {
+  const auto& config = sampler.config();
+  const bool sampled = config.temperature > 0.0F;
+  const double temperature = sampled ? double{config.temperature} : 1.0;
+  sampling::SamplerState ahead = sampler;  // only its uniforms are used
+  DraftChain out;
+  std::vector<double> p(top_k);
+  std::vector<std::size_t> order(top_k);
+  std::size_t previous = 0;
+  for (std::size_t t = 0; t < drafts; ++t) {
+    const auto row = scores.subspan((t * top_k + previous) * top_k, top_k);
+    const double top = *std::ranges::max_element(row);
+    double total = 0.0;
+    for (std::size_t i = 0; i < top_k; ++i)
+      total += p[i] = std::exp((row[i] - top) / temperature);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(
+        order, [&](std::size_t a, std::size_t b) { return p[a] > p[b]; });
+    std::size_t pick = order.front();
+    double kept = total;
+    if (sampled) {
+      // The sampler draws through its candidates from the best down.
+      std::size_t count = 0;
+      kept = 0.0;
+      while (count < top_k && (count == 0 || (kept < config.top_p * total &&
+                                              p[order[count]] >= config.min_p)))
+        kept += p[order[count++]];
+      double draw = ahead.Uniform() * kept;
+      std::size_t i = 0;
+      while (i + 1 < count && draw >= p[order[i]])
+        draw -= p[order[i++]];
+      pick = order[i];
+    }
+    out.tokens.push_back(candidates[t * top_k + pick]);
+    out.confidence.push_back(static_cast<float>(p[pick] / kept));
+    previous = pick;
+  }
+  return out;
+}
+
+DraftCalibration::DraftCalibration(bool sampled) {
+  constexpr double kWeight = 16.0;
+  for (std::size_t b = 0; b < kBins; ++b) {
+    // The middle of the bin; a sampled draft shares its uniform with the
+    // target, so an unlikely one is accepted more often than its probability.
+    constexpr std::array<double, kBins> kMiddle{
+        0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.93, 0.97, 0.99};
+    seen_[b] = kWeight;
+    accepted_[b] = kWeight * (sampled ? 0.3 + 0.69 * kMiddle[b] : kMiddle[b]);
+  }
+}
+
+std::size_t DraftCalibration::Bin(float confidence) {
+  if (confidence < 0.9F)
+    return static_cast<std::size_t>(std::max(confidence, 0.0F) * 10.0F);
+  return confidence < 0.95F ? 9 : confidence < 0.98F ? 10 : 11;
+}
+
+double DraftCalibration::Estimate(float confidence) const {
+  const std::size_t b = Bin(confidence);
+  return accepted_[b] / seen_[b];
+}
+
+void DraftCalibration::Observe(float confidence, bool accepted) {
+  constexpr double kWindow = 1024.0;
+  const std::size_t b = Bin(confidence);
+  seen_[b] += 1.0;
+  accepted_[b] += accepted ? 1.0 : 0.0;
+  if (seen_[b] > kWindow) {  // forget slowly
+    seen_[b] /= 2.0;
+    accepted_[b] /= 2.0;
+  }
+}
+
+std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
+                                      const DraftCalibration& calibration,
+                                      std::size_t max_rows) {
+  std::vector<std::size_t> widths(chains.size());
+  std::vector<std::size_t> best = widths;
+  std::vector<double> reach(chains.size());
+  const auto next = [&](std::size_t i) {
+    const auto& confidence = chains[i].confidence;
+    return widths[i] < confidence.size()
+               ? reach[i] * calibration.Estimate(confidence[widths[i]])
+               : -1.0;
+  };
+  std::ranges::fill(reach, 1.0);
+  const double spent = kDraftMs * static_cast<double>(chains.size());
+  std::size_t rows = chains.size();
+  auto expected = static_cast<double>(rows);
+  double best_rate = expected / (spent + ForwardMs(rows));
+  while (rows < max_rows) {
+    std::size_t pick = 0;
+    for (std::size_t i = 1; i < chains.size(); ++i) {
+      if (next(i) > next(pick))
+        pick = i;
+    }
+    const double gain = next(pick);
+    if (gain < 0.0)
+      break;
+    reach[pick] = gain;
+    ++widths[pick];
+    ++rows;
+    expected += gain;
+    const double rate = expected / (spent + ForwardMs(rows));
+    if (rate > best_rate) {
+      best_rate = rate;
+      best = widths;
+    }
+  }
+  return best;
+}
+
+bool DraftBackoff::Draft() {
+  if (skip_ == 0)
+    return true;
+  --skip_;
+  return false;
+}
+
+void DraftBackoff::Observe(std::size_t tokens, std::size_t sessions,
+                           std::size_t rows) {
+  // The tokens plain steps would have given in the same time.
+  tokens_ += static_cast<double>(tokens);
+  plain_ += (kDraftMs * static_cast<double>(sessions) + ForwardMs(rows)) /
+            ForwardMs(sessions);
+  if (++cycles_ < 8)
+    return;
+  penalty_ = tokens_ < plain_ ? std::clamp(2 * penalty_, 8, 64) : 0;
+  skip_ = penalty_;
+  tokens_ = plain_ = 0.0;
+  cycles_ = 0;
+}
+
+}  // namespace gufo::models::muse_glimmer

@@ -12,11 +12,19 @@ constexpr std::size_t kCancelGroups = 13;
 
 }  // namespace
 
-Engine::Engine(std::unique_ptr<rocm::DeviceModel> model, EngineOptions options)
+Engine::Engine(std::unique_ptr<rocm::DeviceModel> model,
+               std::unique_ptr<rocm::DraftModel> draft, EngineOptions options)
     : model_(std::move(model)),
+      draft_(std::move(draft)),
       options_(options),
-      prefill_(*model_, options.pass_rows, 1, options.max_context),
-      decode_(*model_, rocm::kMaxGemvRows, kMaxBatch, options.max_context) {}
+      prefill_(*model_, options.pass_rows, 1, options.max_context,
+               draft_.get()),
+      decode_(*model_, kMaxVerifyRows, kMaxVerifyRows, options.max_context,
+              draft_.get()) {
+  if (draft_)
+    drafter_ =
+        std::make_unique<rocm::Drafter>(*model_, *draft_, kMaxDraftSessions);
+}
 
 std::unique_ptr<Session> Engine::NewSession() const {
   auto session = std::make_unique<Session>();
@@ -84,27 +92,62 @@ bool Engine::Prefill(Session& session, std::span<const std::int32_t> tokens,
 
 void Engine::Decode(std::span<Session* const> sessions,
                     std::span<const std::int32_t> tokens) {
-  if (sessions.empty() || sessions.size() > kMaxBatch ||
-      sessions.size() != tokens.size())
+  if (sessions.size() > kMaxBatch || sessions.size() != tokens.size())
     throw std::invalid_argument("muse_glimmer: decode out of range");
+  std::vector<Sequence> sequences;
+  for (std::size_t i = 0; i < sessions.size(); ++i)
+    sequences.push_back({sessions[i], tokens.subspan(i, 1)});
+  Verify(sequences);
+  for (std::size_t i = 0; i < sessions.size(); ++i)
+    Accept(*sessions[i], i);
+}
+
+void Engine::Verify(std::span<const Sequence> sequences) {
   std::vector<rocm::Executor::Run> runs;
-  for (Session* session : sessions) {
-    if (session->position >= options_.max_context)
-      throw std::invalid_argument("muse_glimmer: the context is full");
-    Announce(*session, 1);
+  std::vector<std::int32_t> tokens;
+  for (const auto& [session, next] : sequences) {
+    if (next.empty() || next.size() > kMaxVerifyRows ||
+        next.size() > options_.max_context - session->position)
+      throw std::invalid_argument("muse_glimmer: decode out of range");
+    tokens.insert(tokens.end(), next.begin(), next.end());
     runs.push_back({.cache = session->cache.get(),
-                    .rows = 1,
+                    .rows = static_cast<std::uint32_t>(next.size()),
                     .first_position = session->position});
   }
+  if (tokens.empty() || tokens.size() > kMaxVerifyRows)
+    throw std::invalid_argument("muse_glimmer: decode out of range");
+  for (const auto& [session, next] : sequences)
+    Announce(*session, static_cast<std::uint32_t>(next.size()));
   (void)decode_.Forward(runs, tokens,
                         static_cast<std::uint32_t>(tokens.size()));
   decode_.ReadLogits(&rows_);
+}
+
+std::span<const float> Engine::VerifiedLogits(std::size_t row) const {
   const std::size_t vocab = config().vocab_size;
-  for (std::size_t i = 0; i < sessions.size(); ++i) {
-    const auto row = std::span(rows_).subspan(i * vocab, vocab);
-    sessions[i]->logits.assign(row.begin(), row.end());
-    ++sessions[i]->position;
-  }
+  if ((row + 1) * vocab > rows_.size())
+    throw std::invalid_argument("muse_glimmer: no such row");
+  return std::span(rows_).subspan(row * vocab, vocab);
+}
+
+void Engine::Accept(Session& session, std::size_t row) const {
+  const auto logits = VerifiedLogits(row);
+  session.logits.assign(logits.begin(), logits.end());
+  ++session.position;
+}
+
+void Engine::Draft(std::span<const DraftRequest> requests) {
+  if (!drafter_)
+    throw std::logic_error("muse_glimmer: no drafter is loaded");
+  std::vector<rocm::Drafter::Request> blocks;
+  for (const auto& [session, anchor] : requests)
+    blocks.push_back({.cache = session->cache.get(),
+                      .position = session->position,
+                      .anchor = anchor});
+  // A block's keys and values take the slots after the context.
+  for (const auto& request : requests)
+    Announce(*request.session, rocm::kDraftBlock);
+  drafter_->Draft(blocks);
 }
 
 }  // namespace gufo::models::muse_glimmer

@@ -56,7 +56,8 @@ private:
 
 /// Serves sessions to Gufo's prompt cache. A checkpoint is the keys and values
 /// of the global layers, those of the sliding layers inside the window, the
-/// last logits and the position. Rows are copied, never lent.
+/// last logits and the position, and with a drafter its context in the window.
+/// Rows are copied, never lent.
 class CacheAdapter final : public cache::Adapter {
 public:
   /// `identity` names the weights and everything else a checkpoint depends
