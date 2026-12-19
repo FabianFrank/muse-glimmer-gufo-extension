@@ -25,6 +25,7 @@ Served, 400 tokens per reply
 Prompts are read at 730 tok/s.
 
 Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
+[Report bugs here](https://github.com/franzmoca/muse-glimmer-gufo-extension/issues).
 
 ## Models
 
@@ -37,10 +38,12 @@ Meta's GGUF builds are not supported.
 
 ## Quick start
 
-Build Gufo with the extension, from this directory. `flake.lock` pins the Gufo
-revision it was validated with:
+Build Gufo with the extension. The `flake.lock` pins the Gufo revision it was
+validated with:
 
 ```sh
+git clone https://github.com/franzmoca/muse-glimmer-gufo-extension
+cd muse-glimmer-gufo-extension
 nix build    # ./result/bin/gufo
 ```
 
