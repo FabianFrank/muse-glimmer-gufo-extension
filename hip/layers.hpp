@@ -16,9 +16,11 @@ namespace gufo::models::muse_glimmer::rocm {
 /// Widest row EmbedTokens and AddNormQuantize take.
 inline constexpr std::uint32_t kMaxNormColumns = 8192;
 
-/// x[r] = rms(embedding row of tokens[r]). `tokens` is device-accessible.
+/// x[r] = rms(embedding row of tokens[r]), or the row itself. `tokens` is
+/// device-accessible.
 void EmbedTokens(const DeviceMatrix& embedding, const std::int32_t* tokens,
-                 float* x, std::uint32_t rows, float eps, hipStream_t stream);
+                 float* x, std::uint32_t rows, float eps, hipStream_t stream,
+                 bool normalize = true);
 
 /// x[r] += rms(add[r]) * add_gain (skipped when `add` is null), then
 /// out[r] = QuantizeActivations(rms(x[r]) * gain).
@@ -67,8 +69,9 @@ struct KvView {
 };
 
 /// Normalizes, scales and rotates the projected rows at consecutive
-/// positions. Queries go to `q_out` [rows][heads][128] as binary16, carrying
-/// the attention scale in log2 units; keys and values go to the cache.
+/// positions. Queries (none with `heads` zero) go to `q_out` [rows][heads][128]
+/// as binary16, carrying the attention scale in log2 units; keys and values go
+/// to the cache.
 struct PrepareArgs {
   const float* q;
   const float* k;
@@ -76,10 +79,13 @@ struct PrepareArgs {
   std::uint16_t* q_out;
   KvView cache;
   std::uint32_t rows;
+  std::uint32_t heads;
   std::uint32_t kv_heads;
   std::uint32_t first_position;
   float eps;
   float qk_scale;
+  const float* q_gain;  ///< [128] after the norm, or null
+  const float* k_gain;
   /// [64] turns per position of each rotary pair; null leaves keys and
   /// queries unrotated.
   const double* turns;

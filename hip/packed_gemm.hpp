@@ -19,6 +19,11 @@ namespace gufo::models::muse_glimmer::rocm {
                                     std::uint32_t rows, hipStream_t stream,
                                     std::uint32_t sweep = 2);
 
+/// y [rows][w.rows] = x W^T with the kernel for the number of rows. Throws
+/// for unsupported shapes.
+void Project(const DeviceMatrix& w, const DeviceActivations& x, float* y,
+             std::uint32_t rows, hipStream_t stream);
+
 }  // namespace gufo::models::muse_glimmer::rocm
 
 #endif  // GUFO_MODELS_MUSE_GLIMMER_HIP_PACKED_GEMM_HPP_

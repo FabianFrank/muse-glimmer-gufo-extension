@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "hip/device_model.hpp"
+#include "hip/draft_model.hpp"
 #include "hip/layers.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -30,6 +31,8 @@ struct KvCache {
   KvCache& operator=(const KvCache&) = delete;
 
   std::vector<KvView> layers;
+  /// The drafter's layers, rings like the sliding ones.
+  std::vector<KvView> draft;
   std::uint32_t max_context{0};
   std::size_t bytes{0};
   void* allocation{nullptr};
@@ -39,10 +42,12 @@ struct KvCache {
 /// calls must be serialized.
 class Executor {
 public:
-  /// `max_rows` bounds one Forward, and `max_context` every cache. Throws
-  /// std::runtime_error when device memory runs out.
+  /// `max_rows` bounds one Forward, and `max_context` every cache. With
+  /// `draft`, every Forward also computes the drafter's context at its
+  /// positions. Throws std::runtime_error when device memory runs out.
   Executor(const DeviceModel& model, std::uint32_t max_rows,
-           std::uint32_t max_logit_rows, std::uint32_t max_context);
+           std::uint32_t max_logit_rows, std::uint32_t max_context,
+           const DraftModel* draft = nullptr);
   ~Executor();
   Executor(const Executor&) = delete;
   Executor& operator=(const Executor&) = delete;
@@ -51,7 +56,7 @@ public:
   [[nodiscard]] std::unique_ptr<KvCache> CreateCache(std::uint32_t max_context,
                                                      std::string* error) const;
   [[nodiscard]] std::size_t CacheBytes(std::uint32_t max_context) const;
-  /// Positions a sliding layer's ring holds.
+  /// Positions the ring of a sliding or draft layer holds.
   [[nodiscard]] std::uint32_t RingRows(std::uint32_t max_context) const;
 
   /// Evaluates `tokens` at positions first_position onwards and computes the
@@ -90,13 +95,16 @@ public:
   [[nodiscard]] std::vector<std::int32_t> ReadArgmax();
 
 private:
-  void Project(const DeviceMatrix& w, const DeviceActivations& x, float* y,
-               std::uint32_t rows);
   void Layer(std::span<const Run> runs, std::uint32_t index,
              std::uint32_t rows);
+  /// Adds layer `index`'s output to the fused features; after the last one
+  /// the drafter reads, stores its keys and values.
+  void FuseDraft(std::span<const Run> runs, std::uint32_t index,
+                 std::uint32_t rows);
   void Logits(std::uint32_t first_row, std::uint32_t rows);
 
   const DeviceModel& model_;
+  const DraftModel* draft_;
   Tap tap_;
   std::uint32_t max_rows_, max_logit_rows_, max_context_, segment_;
   std::uint32_t last_rows_{0}, last_logit_rows_{0};
@@ -110,6 +118,8 @@ private:
   std::uint16_t* q_half_{nullptr};
   float *gate_{nullptr}, *up_{nullptr}, *logits_{nullptr};
   DeviceActivations act_;
+  float *fused_{nullptr}, *fused_part_{nullptr};
+  DeviceActivations draft_act_;
 };
 
 }  // namespace gufo::models::muse_glimmer::rocm

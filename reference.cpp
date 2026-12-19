@@ -3,10 +3,13 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace gufo::models::muse_glimmer {
 namespace {
@@ -189,6 +192,48 @@ void Add(Rows& x, const Rows& y) {
     x.values[i] += y.values[i];
 }
 
+float Brain(const std::uint8_t* data, std::size_t index) {
+  std::uint16_t bits;
+  std::memcpy(&bits, data + 2 * index, 2);
+  return std::bit_cast<float>(std::uint32_t{bits} << 16U);
+}
+
+/// y = x M^T for a bfloat16 M of `rows` rows.
+Rows MultiplyBrain(const std::uint8_t* matrix, std::uint32_t rows,
+                   const Rows& x) {
+  Rows y(x.count, rows);
+#pragma omp parallel
+  {
+    std::vector<float> weights(x.width);
+#pragma omp for schedule(static)
+    for (std::int64_t row = 0; row < std::int64_t{rows}; ++row) {
+      for (std::size_t i = 0; i < x.width; ++i)
+        weights[i] = Brain(matrix, std::size_t(row) * x.width + i);
+      for (std::size_t t = 0; t < x.count; ++t)
+        y[t][row] = Dot(weights.data(), x[t], x.width);
+    }
+  }
+  return y;
+}
+
+/// One side of a drafter convolution over the block's rows.
+Rows Convolve(const DraftConfig& c, const DraftConv& conv, const Rows& dynamic,
+              const Rows& x, std::uint32_t side) {
+  Rows y(x.count, x.width);
+  for (std::uint32_t tap = 0; tap < kConvTaps; ++tap) {
+    const std::size_t part = side * kConvTaps + tap;
+    for (std::size_t t = tap; t < x.count; ++t) {
+      for (std::size_t i = 0; i < x.width; ++i) {
+        const float weight =
+            dynamic[t][part * c.ConvGroups() + i / c.conv_group] +
+            Brain(conv.base, part * x.width + i);
+        y[t][i] += weight * x[t - tap][i];
+      }
+    }
+  }
+  return y;
+}
+
 }  // namespace
 
 void DecodeRow(const PackedMatrix& matrix, std::uint32_t row, float* out) {
@@ -270,6 +315,158 @@ std::vector<float> ReferenceLogits(const ModelWeights& model,
             std::tanh(value * c.output_multiplier / c.final_logit_softcap);
   }
   return std::move(logits.values);
+}
+
+DraftReference::DraftReference(const ModelWeights& target,
+                               const DraftWeights& draft,
+                               std::span<const float> features,
+                               bool int8_activations)
+    : target_(target), draft_(draft), int8_(int8_activations) {
+  const DraftConfig& c = draft.config;
+  const ReferenceOptions options{.int8_activations = int8_};
+  Rows x(features.size() / draft.fuse.cols, draft.fuse.cols);
+  if (x.values.size() != features.size())
+    throw std::invalid_argument("reference: feature width mismatch");
+  std::ranges::copy(features, x.values.begin());
+  if (int8_) {
+    for (std::size_t t = 0; t < x.count; ++t) {
+      for (std::size_t at = 0; at < x.width; at += c.hidden_size)
+        QuantizeActivations({x[t] + at, c.hidden_size});
+    }
+  }
+  Rows h = Multiply(draft.fuse, x);
+  RmsNorm(h, draft.context_norm, c.rms_eps);
+  Quantize(h, options);
+  for (const DraftLayerWeights& w : draft.layers) {
+    Rows k = Multiply(w.k, h);
+    Rows v = Multiply(w.v, h);
+    for (std::size_t t = 0; t < k.count; ++t) {
+      for (std::uint32_t head = 0; head < c.num_kv_heads; ++head) {
+        float* key = k[t] + std::size_t{head} * c.head_dim;
+        RmsNorm(key, c.head_dim, w.k_norm.data(), c.rms_eps);
+        Rotate(key, c.head_dim, t, c.rope_theta);
+      }
+    }
+    context_.push_back({std::move(k.values), std::move(v.values)});
+  }
+}
+
+DraftReference::Block DraftReference::Draft(std::size_t position,
+                                            std::int32_t anchor) const {
+  const DraftConfig& c = draft_.config;
+  const ReferenceOptions options{.int8_activations = int8_};
+  const std::uint32_t dim = c.head_dim;
+  const std::uint32_t share = c.num_heads / c.num_kv_heads;
+  Rows x(c.block_size, c.hidden_size);
+  for (std::size_t t = 0; t < x.count; ++t)
+    DecodeRow(target_.embedding,
+              static_cast<std::uint32_t>(t == 0 ? anchor : c.mask_token), x[t]);
+  const std::size_t first =
+      position + 1 > c.sliding_window ? position + 1 - c.sliding_window : 0;
+  for (std::size_t layer = 0; layer < draft_.layers.size(); ++layer) {
+    const DraftLayerWeights& w = draft_.layers[layer];
+    Rows h = x;
+    RmsNorm(h, w.attn_norm, c.rms_eps);
+    const std::uint32_t projected = 2 * kConvTaps * c.ConvGroups();
+    Rows dynamic = MultiplyBrain(w.attn_conv.projection, projected, h);
+    h = Convolve(c, w.attn_conv, dynamic, h, 0);
+    Quantize(h, options);
+    Rows q = Multiply(w.q, h);
+    Rows k = Multiply(w.k, h);
+    const Rows v = Multiply(w.v, h);
+    for (std::size_t t = 0; t < x.count; ++t) {
+      for (std::uint32_t head = 0; head < c.num_heads; ++head) {
+        float* query = q[t] + std::size_t{head} * dim;
+        RmsNorm(query, dim, w.q_norm.data(), c.rms_eps);
+        Rotate(query, dim, position + t, c.rope_theta);
+      }
+      for (std::uint32_t head = 0; head < c.num_kv_heads; ++head) {
+        float* key = k[t] + std::size_t{head} * dim;
+        RmsNorm(key, dim, w.k_norm.data(), c.rms_eps);
+        Rotate(key, dim, position + t, c.rope_theta);
+      }
+    }
+    const Kv& context = context_[layer];
+    Rows out(x.count, c.QDim());
+#pragma omp parallel for schedule(static)
+    for (std::int64_t t = 0; t < static_cast<std::int64_t>(x.count); ++t) {
+      std::vector<float> score(position + x.count - first);
+      for (std::uint32_t head = 0; head < c.num_heads; ++head) {
+        const std::size_t kv = std::size_t{head / share} * dim;
+        const auto row = [&](const std::vector<float>& before,
+                             const Rows& block, std::size_t s) {
+          return (s < position ? before.data() + s * c.KvDim()
+                               : block[s - position]) +
+                 kv;
+        };
+        const float* query = q[t] + std::size_t{head} * dim;
+        float top = -INFINITY;
+        for (std::size_t s = first; s < position + x.count; ++s) {
+          score[s - first] = Dot(query, row(context.k, k, s), dim) /
+                             std::sqrt(static_cast<float>(dim));
+          top = std::max(top, score[s - first]);
+        }
+        double total = 0.0;
+        for (float& value : score) {
+          value = std::exp(value - top);
+          total += value;
+        }
+        float* result = out[t] + std::size_t{head} * dim;
+        for (std::size_t s = first; s < position + x.count; ++s) {
+          const auto p = static_cast<float>(score[s - first] / total);
+          const float* value = row(context.v, v, s);
+          for (std::uint32_t i = 0; i < dim; ++i)
+            result[i] += p * value[i];
+        }
+      }
+    }
+    Quantize(out, options);
+    Add(x, Convolve(c, w.attn_conv, dynamic, Multiply(w.o, out), 1));
+
+    h = x;
+    RmsNorm(h, w.ffn_norm, c.rms_eps);
+    dynamic = MultiplyBrain(w.ffn_conv.projection, projected, h);
+    h = Convolve(c, w.ffn_conv, dynamic, h, 0);
+    Quantize(h, options);
+    const Rows gate = Multiply(w.ffn_gate, h);
+    Rows hidden = Multiply(w.ffn_up, h);
+    for (std::size_t i = 0; i < hidden.values.size(); ++i)
+      hidden.values[i] *= gate.values[i] / (1.0F + std::exp(-gate.values[i]));
+    Quantize(hidden, options);
+    Add(x, Convolve(c, w.ffn_conv, dynamic, Multiply(w.ffn_down, hidden), 1));
+  }
+  RmsNorm(x, draft_.output_norm, c.rms_eps);
+  const Rows condition = MultiplyBrain(draft_.selector, c.rank, x);
+  Quantize(x, options);
+  const Rows logits = Multiply(target_.lm_head, x);
+
+  Block out;
+  std::vector<std::int32_t> order(c.vocab_size);
+  std::vector<std::int32_t> before(c.top_k, anchor);
+  for (std::size_t t = 1; t < x.count; ++t) {
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::partial_sort(
+        order, order.begin() + c.top_k, [&](std::int32_t a, std::int32_t b) {
+          return logits[t][a] != logits[t][b] ? logits[t][a] > logits[t][b]
+                                              : a < b;
+        });
+    const std::vector<std::int32_t> best(order.begin(),
+                                         order.begin() + c.top_k);
+    for (const std::int32_t previous : before) {
+      for (const std::int32_t next : best) {
+        float score = logits[t][next];
+        for (std::uint32_t r = 0; r < c.rank; ++r)
+          score +=
+              condition[t][r] *
+              Brain(draft_.predecessor, std::size_t(previous) * c.rank + r) *
+              Brain(draft_.successor, std::size_t(next) * c.rank + r);
+        out.scores.push_back(score);
+      }
+    }
+    out.candidates.insert(out.candidates.end(), best.begin(), best.end());
+    before = best;
+  }
+  return out;
 }
 
 }  // namespace gufo::models::muse_glimmer

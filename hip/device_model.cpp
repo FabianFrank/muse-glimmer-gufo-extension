@@ -1,51 +1,13 @@
 #include "hip/device_model.hpp"
 
-#include <cmath>
 #include <cstdint>
-#include <numbers>
-#include <stdexcept>
+#include <exception>
 
+#include "hip/arena.hpp"
 #include "hip/layers.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
-
-/// Lays arrays out back to back; with a null base it only measures.
-class Arena {
-public:
-  explicit Arena(std::uint8_t* base) : base_(base) {}
-
-  const void* Add(const void* source, std::size_t bytes) {
-    std::uint8_t* at = base_ == nullptr ? nullptr : base_ + size_;
-    size_ += (bytes + 255) / 256 * 256;
-    if (at != nullptr) {
-      const hipError_t status =
-          hipMemcpy(at, source, bytes, hipMemcpyHostToDevice);
-      if (status != hipSuccess)
-        throw std::runtime_error(std::string("weight upload: ") +
-                                 hipGetErrorString(status));
-    }
-    return at;
-  }
-  DeviceMatrix Add(const PackedMatrix& m) {
-    const std::size_t halves = std::size_t{m.rows} * (m.cols / kGroupSize);
-    DeviceMatrix out{.rows = m.rows, .cols = m.cols};
-    out.codes = static_cast<const std::uint32_t*>(
-        Add(m.codes, std::size_t{m.rows} * m.cols / 2));
-    out.scale = static_cast<const std::uint16_t*>(Add(m.scale, halves * 2));
-    out.offset = static_cast<const std::uint16_t*>(Add(m.offset, halves * 2));
-    return out;
-  }
-  const float* Add(const std::vector<float>& values) {
-    return static_cast<const float*>(
-        Add(values.data(), values.size() * sizeof(float)));
-  }
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
-
-private:
-  std::uint8_t* base_;
-  std::size_t size_{0};
-};
 
 void Place(const ModelWeights& weights, Arena& arena, DeviceModel* out) {
   const Config& c = weights.config;
@@ -68,15 +30,8 @@ void Place(const ModelWeights& weights, Arena& arena, DeviceModel* out) {
     layer.post_attn_norm = arena.Add(w.post_attn_norm);
     layer.ffn_norm = arena.Add(w.ffn_norm);
     layer.post_ffn_norm = arena.Add(w.post_ffn_norm);
-    if (c.IsSliding(i)) {
-      std::vector<double> turns(kHeadDim / 2);
-      for (std::size_t p = 0; p < turns.size(); ++p)
-        turns[p] = std::pow(double{c.rope_theta[i]},
-                            -2.0 * static_cast<double>(p) / kHeadDim) /
-                   (2.0 * std::numbers::pi);
-      layer.turns = static_cast<const double*>(
-          arena.Add(turns.data(), turns.size() * sizeof(double)));
-    }
+    if (c.IsSliding(i))
+      layer.turns = arena.AddTurns(c.rope_theta[i]);
     out->layers.push_back(layer);
   }
 }

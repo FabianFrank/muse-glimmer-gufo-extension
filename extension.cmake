@@ -6,9 +6,11 @@ gufo_extension_target(
   SOURCES
     chat_template.cpp
     config.cpp
+    draft_weights.cpp
     output_stream.cpp
     pretokenizer.cpp
     probe.cpp
+    tensor_files.cpp
     tokenizer.cpp
     unicode.cpp
     unicode_tables.cpp
@@ -25,8 +27,8 @@ endif()
 # Device side.
 gufo_extension_target(
   NAME gufo_muse_glimmer_hip
-  SOURCES cache_adapter.cpp engine.cpp hip/device_model.cpp hip/executor.cpp
-    runner.cpp
+  SOURCES cache_adapter.cpp engine.cpp hip/device_model.cpp
+    hip/draft_model.cpp hip/drafter.cpp hip/executor.cpp runner.cpp
   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_core
     gufo_ext_cache gufo_ext_hip
 )
@@ -34,8 +36,8 @@ if(TARGET gufo_muse_glimmer_hip)
   # A projection's rows must round the same at every batch width, so it keeps
   # strict floating-point semantics.
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
-    SOURCES hip/attention.hip.cpp hip/layers.hip.cpp hip/packed_gemm.hip.cpp
-      hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
+    SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp hip/layers.hip.cpp
+      hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
     OPTIONS -O3 -fno-fast-math -ffp-contract=off
       -Wno-unused-command-line-argument)
   target_include_directories(gufo_muse_glimmer_hip PUBLIC
@@ -94,7 +96,7 @@ _muse_glimmer_test(config)
 _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-foreach(name IN ITEMS projection executor session)
+foreach(name IN ITEMS projection executor session drafter)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
   if(TARGET muse_glimmer_${name}_test)
@@ -112,6 +114,18 @@ gufo_extension_target(
 )
 if(TARGET muse_glimmer_gpu_probe)
   set_target_properties(muse_glimmer_gpu_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
+# Measures the drafter on the released weights.
+gufo_extension_target(
+  NAME muse_glimmer_draft_probe
+  SOURCES tests/draft_probe.cpp
+  LINK_LIBRARIES gufo_muse_glimmer_hip gufo_muse_glimmer_reference
+    gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_hip
+)
+if(TARGET muse_glimmer_draft_probe)
+  set_target_properties(muse_glimmer_draft_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # Prints the oracle's logits for given token ids; see tools/compare_llama.py.

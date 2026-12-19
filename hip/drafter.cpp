@@ -1,0 +1,205 @@
+#include "hip/drafter.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+#include "hip/packed_gemm.hpp"
+
+namespace gufo::models::muse_glimmer::rocm {
+namespace {
+
+void Check(hipError_t status, const char* what) {
+  if (status != hipSuccess)
+    throw std::runtime_error(std::string("muse_glimmer drafter: ") + what +
+                             ": " + hipGetErrorString(status));
+}
+
+/// Places arrays in one allocation; with a null base it only measures.
+struct Layout {
+  template<class T>
+  void operator()(T*& pointer, std::size_t count) {
+    if (base != nullptr)
+      pointer = reinterpret_cast<T*>(base + size);
+    size += (count * sizeof(T) + 255) / 256 * 256;
+  }
+  std::uint8_t* base{nullptr};
+  std::size_t size{0};
+};
+
+constexpr std::uint32_t kDrafts = kDraftBlock - 1;
+
+}  // namespace
+
+Drafter::Drafter(const DeviceModel& target, const DraftModel& draft,
+                 std::uint32_t max_blocks)
+    : target_(target), draft_(draft), max_blocks_(max_blocks) {
+  const DraftConfig& c = draft.config;
+  const std::size_t rows = std::size_t{max_blocks} * kDraftBlock;
+  const std::size_t drafts = std::size_t{max_blocks} * kDrafts;
+  const std::size_t widest = std::max({c.hidden_size, c.ffn_size, c.QDim()});
+  const auto device = [&](Layout place) {
+    place(x_, rows * c.hidden_size);
+    place(h_, rows * c.hidden_size);
+    place(y_, rows * c.hidden_size);
+    place(dynamic_, rows * 2 * kConvTaps * c.ConvGroups());
+    place(q_, rows * c.QDim());
+    place(q_half_, rows * c.QDim());
+    place(k_, rows * c.KvDim());
+    place(v_, rows * c.KvDim());
+    place(gate_, rows * c.ffn_size);
+    place(up_, rows * c.ffn_size);
+    place(condition_, drafts * c.rank);
+    place(logits_, drafts * c.vocab_size);
+    place(act_.codes, rows * widest / 4);
+    place(act_.sums, rows * widest / kGroupSize);
+    place(act_.scale, rows);
+    return place.size;
+  };
+  const auto host = [&](Layout place) {
+    place(tokens_, rows);
+    place(anchors_, max_blocks);
+    place(candidates_, drafts * kCandidates);
+    place(scores_, drafts * kCandidates * kCandidates);
+    return place.size;
+  };
+  Check(hipStreamCreate(&stream_), "stream");
+  Check(hipMalloc(&scratch_, device({})), "scratch memory");
+  (void)device({.base = static_cast<std::uint8_t*>(scratch_)});
+  Check(hipHostMalloc(&host_, host({})), "host memory");
+  (void)host({.base = static_cast<std::uint8_t*>(host_)});
+}
+
+Drafter::~Drafter() {
+  if (stream_ != nullptr) {
+    (void)hipStreamSynchronize(stream_);
+    (void)hipStreamDestroy(stream_);
+  }
+  (void)hipFree(scratch_);
+  (void)hipHostFree(host_);
+}
+
+void Drafter::ProjectBlocks(const DeviceMatrix& w, float* y,
+                            std::uint32_t rows) {
+  for (std::uint32_t row = 0; row < rows; row += kMaxGemvRows) {
+    const std::size_t at = row;
+    Project(w,
+            {.codes = act_.codes + at * (w.cols / 4),
+             .sums = act_.sums + at * (w.cols / kGroupSize),
+             .scale = act_.scale + at},
+            y + at * w.rows, std::min(rows - row, kMaxGemvRows), stream_);
+  }
+}
+
+void Drafter::Draft(std::span<const Request> requests) {
+  const DraftConfig& c = draft_.config;
+  if (requests.empty() || requests.size() > max_blocks_)
+    throw std::invalid_argument("muse_glimmer: draft out of range");
+  const auto blocks = static_cast<std::uint32_t>(requests.size());
+  const std::uint32_t rows = blocks * kDraftBlock;
+  for (std::uint32_t b = 0; b < blocks; ++b) {
+    if (requests[b].anchor < 0 ||
+        static_cast<std::uint32_t>(requests[b].anchor) >= c.vocab_size)
+      throw std::invalid_argument("muse_glimmer: token out of range");
+    std::int32_t* const tokens = tokens_ + std::size_t{b} * kDraftBlock;
+    std::fill_n(tokens, kDraftBlock, c.mask_token);
+    tokens[0] = anchors_[b] = requests[b].anchor;
+  }
+  const std::uint32_t projected = 2 * kConvTaps * c.ConvGroups();
+  const std::uint32_t hidden = c.hidden_size;
+  // h_ = norm(x_ + add), and the sublayer's input from the first side of its
+  // convolution.
+  const auto enter = [&](const float* add, const float* norm,
+                         const DeviceConv& conv) {
+    ResidualNorm(x_, add, norm, c.rms_eps, h_, rows, hidden, stream_);
+    MultiplyBrain(conv.projection, projected, h_, dynamic_, rows, hidden,
+                  stream_);
+    Convolve(conv, 0, dynamic_, h_, y_, rows, hidden, stream_);
+    QuantizeActivationRows(y_, act_, rows, hidden, stream_);
+  };
+  // y_ = the second side over the sublayer's output.
+  const auto leave = [&](const DeviceMatrix& out, const DeviceConv& conv) {
+    ProjectBlocks(out, h_, rows);
+    Convolve(conv, 1, dynamic_, h_, y_, rows, hidden, stream_);
+  };
+  EmbedTokens(target_.embedding, tokens_, x_, rows, 0.0F, stream_, false);
+  const float* add = nullptr;
+  for (std::size_t i = 0; i < draft_.layers.size(); ++i) {
+    const DraftLayer& w = draft_.layers[i];
+    enter(add, w.attn_norm, w.attn_conv);
+    add = y_;
+    ProjectBlocks(w.q, q_, rows);
+    ProjectBlocks(w.k, k_, rows);
+    ProjectBlocks(w.v, v_, rows);
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      const std::size_t row = std::size_t{b} * kDraftBlock;
+      const KvView& view = requests[b].cache->draft[i];
+      std::uint16_t* const q = q_half_ + row * c.QDim();
+      PrepareAttention({.q = q_ + row * c.QDim(),
+                        .k = k_ + row * c.KvDim(),
+                        .v = v_ + row * c.KvDim(),
+                        .q_out = q,
+                        .cache = view,
+                        .rows = kDraftBlock,
+                        .heads = c.num_heads,
+                        .kv_heads = c.num_kv_heads,
+                        .first_position = requests[b].position,
+                        .eps = c.rms_eps,
+                        .qk_scale = 1.0F,
+                        .q_gain = w.q_norm,
+                        .k_gain = w.k_norm,
+                        .turns = draft_.turns,
+                        .int4_kv = false},
+                       stream_);
+      BlockAttention({.q = q,
+                      .cache = view,
+                      .out = q_ + row * c.QDim(),
+                      .kv_heads = c.num_kv_heads,
+                      .position = requests[b].position,
+                      .window = c.sliding_window},
+                     stream_);
+    }
+    QuantizeActivationRows(q_, act_, rows, c.QDim(), stream_);
+    leave(w.o, w.attn_conv);
+    enter(add, w.ffn_norm, w.ffn_conv);
+    ProjectBlocks(w.ffn_gate, gate_, rows);
+    ProjectBlocks(w.ffn_up, up_, rows);
+    SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
+    leave(w.ffn_down, w.ffn_conv);
+  }
+  ResidualNorm(x_, add, draft_.output_norm, c.rms_eps, h_, rows, hidden,
+               stream_);
+  // The anchors' rows propose nothing.
+  QuantizeActivationRows(h_, act_, rows, hidden, stream_);
+  for (std::uint32_t b = 0; b < blocks; ++b) {
+    const std::size_t row = std::size_t{b} * kDraftBlock + 1;
+    const std::size_t out = std::size_t{b} * kDrafts;
+    MultiplyBrain(draft_.selector, c.rank, h_ + row * hidden,
+                  condition_ + out * c.rank, kDrafts, hidden, stream_);
+    Project(target_.lm_head,
+            {.codes = act_.codes + row * (hidden / 4),
+             .sums = act_.sums + row * (hidden / kGroupSize),
+             .scale = act_.scale + row},
+            logits_ + out * c.vocab_size, kDrafts, stream_);
+  }
+  TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_);
+  ScoreCandidates({.logits = logits_,
+                   .candidates = candidates_,
+                   .condition = condition_,
+                   .predecessor = draft_.predecessor,
+                   .successor = draft_.successor,
+                   .anchors = anchors_,
+                   .scores = scores_,
+                   .vocab = c.vocab_size,
+                   .rank = c.rank},
+                  blocks * kDrafts, stream_);
+  Check(hipStreamSynchronize(stream_), "drafting");
+}
+
+DraftLattice Drafter::Lattice(std::size_t request) const {
+  return {.candidates = candidates_ + request * kDrafts * kCandidates,
+          .scores = scores_ + request * kDrafts * kCandidates * kCandidates};
+}
+
+}  // namespace gufo::models::muse_glimmer::rocm

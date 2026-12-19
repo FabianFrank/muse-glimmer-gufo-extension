@@ -1,0 +1,75 @@
+#ifndef GUFO_MODELS_MUSE_GLIMMER_HIP_DRAFT_LAYERS_HPP_
+#define GUFO_MODELS_MUSE_GLIMMER_HIP_DRAFT_LAYERS_HPP_
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "hip/draft_model.hpp"
+#include "hip/layers.hpp"
+
+namespace gufo::models::muse_glimmer::rocm {
+
+// Kernels only the drafter uses. A block is kDraftBlock consecutive rows.
+inline constexpr std::uint32_t kDraftBlock = 16;
+inline constexpr std::uint32_t kDraftShare = 4;  ///< Query heads per KV head.
+inline constexpr std::uint32_t kConvGroup = 16;
+inline constexpr std::uint32_t kCandidates = 16;
+
+/// y[i] += x[i].
+void AddRows(float* y, const float* x, std::size_t count, hipStream_t stream);
+
+/// x[r] += add[r] (skipped when `add` is null), then out[r] = rms(x[r]) * gain.
+void ResidualNorm(float* x, const float* add, const float* gain, float eps,
+                  float* out, std::uint32_t rows, std::uint32_t cols,
+                  hipStream_t stream);
+
+/// y [rows][m] = x M^T for a bfloat16 M [m][cols].
+void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
+                   float* y, std::uint32_t rows, std::uint32_t cols,
+                   hipStream_t stream);
+
+/// One side of a DraftConv over whole blocks. `dynamic` is the projection's
+/// output, [rows][2][2][cols / kConvGroup].
+void Convolve(const DeviceConv& conv, std::uint32_t side, const float* dynamic,
+              const float* x, float* y, std::uint32_t rows, std::uint32_t cols,
+              hipStream_t stream);
+
+/// Attention of one block at `position`: every row sees the block and the
+/// context in the window of its first row.
+struct BlockAttentionArgs {
+  const std::uint16_t* q;  ///< [kDraftBlock][heads][128]
+  KvView cache;
+  float* out;  ///< [kDraftBlock][heads * 128]
+  std::uint32_t kv_heads;
+  std::uint32_t position;
+  std::uint32_t window;
+};
+void BlockAttention(const BlockAttentionArgs& args, hipStream_t stream);
+
+/// The indices of the kCandidates largest values of each row, best first and
+/// the lowest index first among equals.
+void TopCandidates(const float* logits, std::int32_t* best, std::uint32_t rows,
+                   std::uint32_t cols, hipStream_t stream);
+
+/// scores [rows][kCandidates][kCandidates]: each candidate's logit plus its
+/// transition from each candidate of the row before, or from anchors[block]
+/// in a block's first row. Blocks have kDraftBlock - 1 rows here.
+struct SelectorArgs {
+  const float* logits;             ///< [rows][vocab]
+  const std::int32_t* candidates;  ///< [rows][kCandidates]
+  const float* condition;          ///< [rows][rank]
+  const std::uint16_t* predecessor;
+  const std::uint16_t* successor;
+  const std::int32_t* anchors;
+  float* scores;
+  std::uint32_t vocab;
+  std::uint32_t rank;
+};
+void ScoreCandidates(const SelectorArgs& args, std::uint32_t rows,
+                     hipStream_t stream);
+
+}  // namespace gufo::models::muse_glimmer::rocm
+
+#endif  // GUFO_MODELS_MUSE_GLIMMER_HIP_DRAFT_LAYERS_HPP_

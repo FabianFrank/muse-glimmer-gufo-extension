@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "hip/draft_layers.hpp"
 #include "hip/packed_gemm.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -26,8 +27,10 @@ KvCache::~KvCache() {
 }
 
 Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
-                   std::uint32_t max_logit_rows, std::uint32_t max_context)
+                   std::uint32_t max_logit_rows, std::uint32_t max_context,
+                   const DraftModel* draft)
     : model_(model),
+      draft_(draft),
       max_rows_(max_rows),
       max_logit_rows_(std::min(max_logit_rows, max_rows)),
       max_context_(max_context),
@@ -65,6 +68,15 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
     place(logits_, std::size_t{max_logit_rows_} * c.vocab_size);
     place(partials_,
           AttentionPartialFloats(c.num_kv_heads, max_context_, segment_));
+    if (draft_ != nullptr) {
+      // They hold the drafter's keys and values afterwards.
+      const std::size_t width = std::max(c.hidden_size, draft_->config.KvDim());
+      place(fused_, rows * width);
+      place(fused_part_, rows * width);
+      place(draft_act_.codes, rows * c.hidden_size / 4);
+      place(draft_act_.sums, rows * c.hidden_size / kGroupSize);
+      place(draft_act_.scale, rows);
+    }
   };
   layout();
   Check(hipStreamCreate(&stream_), "stream");
@@ -90,10 +102,13 @@ Executor::~Executor() {
 }
 
 std::uint32_t Executor::RingRows(std::uint32_t max_context) const {
-  return std::min(RoundUp(max_context, kKeyTile),
-                  RoundUp(model_.config.sliding_window + max_rows_ +
-                              std::max(max_rows_, kCheckpointRows),
-                          kKeyTile));
+  const std::uint32_t window =
+      std::max(model_.config.sliding_window,
+               draft_ != nullptr ? draft_->config.sliding_window : 0);
+  return std::min(
+      RoundUp(max_context, kKeyTile),
+      RoundUp(window + max_rows_ + std::max(max_rows_, kCheckpointRows),
+              kKeyTile));
 }
 
 std::size_t Executor::CacheBytes(std::uint32_t max_context) const {
@@ -102,7 +117,11 @@ std::size_t Executor::CacheBytes(std::uint32_t max_context) const {
   for (std::uint32_t i = 0; i < c.num_layers; ++i)
     rows +=
         c.IsSliding(i) ? RingRows(max_context) : RoundUp(max_context, kKeyTile);
-  return rows * 2 * c.KvDim() * sizeof(std::uint16_t);
+  std::size_t values = rows * 2 * c.KvDim();
+  if (draft_ != nullptr)
+    values += std::size_t{RingRows(max_context)} * 2 * draft_->config.KvDim() *
+              draft_->layers.size();
+  return values * sizeof(std::uint16_t);
 }
 
 std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
@@ -132,16 +151,13 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
         {.k = at, .v = at + tile * tiles, .ring_tiles = tiles});
     at += 2 * tile * tiles;
   }
+  if (draft_ != nullptr) {
+    const std::size_t half =
+        std::size_t{draft_->config.KvDim()} * kKeyTile * ring;
+    for (std::size_t i = 0; i < draft_->layers.size(); ++i, at += 2 * half)
+      cache->draft.push_back({.k = at, .v = at + half, .ring_tiles = ring});
+  }
   return cache;
-}
-
-void Executor::Project(const DeviceMatrix& w, const DeviceActivations& x,
-                       float* y, std::uint32_t rows) {
-  const bool launched = rows <= kMaxGemvRows
-                            ? LaunchPackedGemv(w, x, y, rows, stream_)
-                            : LaunchPackedGemm(w, x, y, rows, stream_);
-  if (!launched)
-    throw std::logic_error("muse_glimmer: unsupported projection");
 }
 
 void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
@@ -150,10 +166,10 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
   // act_ holds the normalized attention input.
-  Project(w.q, act_, q_, rows);
-  Project(w.k, act_, k_, rows);
-  Project(w.v, act_, v_, rows);
-  Project(w.attn_gate, act_, attn_gate_, rows);
+  Project(w.q, act_, q_, rows, stream_);
+  Project(w.k, act_, k_, rows, stream_);
+  Project(w.v, act_, v_, rows, stream_);
+  Project(w.attn_gate, act_, attn_gate_, rows, stream_);
   std::size_t row = 0;
   for (const Run& run : runs) {
     const KvView& view = run.cache->layers[index];
@@ -164,10 +180,13 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                       .q_out = q,
                       .cache = view,
                       .rows = run.rows,
+                      .heads = c.num_heads,
                       .kv_heads = c.num_kv_heads,
                       .first_position = run.first_position,
                       .eps = c.rms_eps,
                       .qk_scale = c.qk_scale,
+                      .q_gain = nullptr,
+                      .k_gain = nullptr,
                       .turns = w.turns,
                       .int4_kv = !sliding},
                      stream_);
@@ -185,7 +204,7 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
     row += run.rows;
   }
   QuantizeActivationRows(attn_, act_, rows, c.QDim(), stream_);
-  Project(w.o, act_, hidden_, rows);
+  Project(w.o, act_, hidden_, rows, stream_);
   AddNormArgs norm{.x = x_,
                    .add = hidden_,
                    .add_gain = w.post_attn_norm,
@@ -196,14 +215,67 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                    .rows = rows,
                    .cols = c.hidden_size};
   AddNormQuantize(norm, stream_);
-  Project(w.ffn_gate, act_, gate_, rows);
-  Project(w.ffn_up, act_, up_, rows);
+  Project(w.ffn_gate, act_, gate_, rows, stream_);
+  Project(w.ffn_up, act_, up_, rows, stream_);
   SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
-  Project(w.ffn_down, act_, hidden_, rows);
+  Project(w.ffn_down, act_, hidden_, rows, stream_);
   norm.add_gain = w.post_ffn_norm;
   norm.gain = index + 1 < c.num_layers ? model_.layers[index + 1].attn_norm
                                        : model_.output_norm;
   AddNormQuantize(norm, stream_);
+}
+
+void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
+                         std::uint32_t rows) {
+  const DraftConfig& c = draft_->config;
+  const auto tap = std::ranges::find(c.target_layers, index);
+  if (tap == c.target_layers.end())
+    return;
+  const auto part = static_cast<std::size_t>(tap - c.target_layers.begin());
+  QuantizeActivationRows(x_, draft_act_, rows, c.hidden_size, stream_);
+  Project(draft_->fuse[part], draft_act_, part == 0 ? fused_ : fused_part_,
+          rows, stream_);
+  if (part != 0)
+    AddRows(fused_, fused_part_, std::size_t{rows} * c.hidden_size, stream_);
+  if (part + 1 != c.target_layers.size())
+    return;
+  AddNormQuantize({.x = fused_,
+                   .add = nullptr,
+                   .add_gain = nullptr,
+                   .add_eps = 0.0F,
+                   .gain = draft_->context_norm,
+                   .eps = c.rms_eps,
+                   .out = draft_act_,
+                   .rows = rows,
+                   .cols = c.hidden_size},
+                  stream_);
+  float* const keys = fused_;
+  float* const values = fused_part_;
+  for (std::size_t i = 0; i < draft_->layers.size(); ++i) {
+    const DraftLayer& w = draft_->layers[i];
+    Project(w.k, draft_act_, keys, rows, stream_);
+    Project(w.v, draft_act_, values, rows, stream_);
+    std::size_t row = 0;
+    for (const Run& run : runs) {
+      PrepareAttention({.q = nullptr,
+                        .k = keys + row * c.KvDim(),
+                        .v = values + row * c.KvDim(),
+                        .q_out = nullptr,
+                        .cache = run.cache->draft[i],
+                        .rows = run.rows,
+                        .heads = 0,
+                        .kv_heads = c.num_kv_heads,
+                        .first_position = run.first_position,
+                        .eps = c.rms_eps,
+                        .qk_scale = 1.0F,
+                        .q_gain = nullptr,
+                        .k_gain = w.k_norm,
+                        .turns = draft_->turns,
+                        .int4_kv = false},
+                       stream_);
+      row += run.rows;
+    }
+  }
 }
 
 void Executor::Forward(KvCache& cache, std::span<const std::int32_t> tokens,
@@ -251,6 +323,8 @@ bool Executor::Forward(std::span<const Run> runs,
                   stream_);
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     Layer(runs, i, rows);
+    if (draft_ != nullptr)
+      FuseDraft(runs, i, rows);
     if (tap_)
       tap_(i, x_, rows, stream_);
     if (between && i + 1 < c.num_layers && !between(i)) {
@@ -280,7 +354,7 @@ void Executor::Logits(std::uint32_t first_row, std::uint32_t rows) {
           {.codes = act_.codes + skip * (c.hidden_size / 4),
            .sums = act_.sums + skip * (c.hidden_size / kGroupSize),
            .scale = act_.scale + skip},
-          logits_, rows);
+          logits_, rows, stream_);
   CapLogits(logits_, std::size_t{rows} * c.vocab_size, c.output_multiplier,
             c.final_logit_softcap, stream_);
 }

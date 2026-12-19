@@ -1,41 +1,13 @@
 #include "config.hpp"
 
-#include <cmath>
 #include <exception>
 #include <fstream>
-#include <gufo/ext/json.hpp>
 #include <iterator>
-#include <limits>
-#include <stdexcept>
+
+#include "json_fields.hpp"
 
 namespace gufo::models::muse_glimmer {
 namespace {
-
-const json::Value& Member(const json::Value& object, const char* key) {
-  const json::Value* value = object.find(key);
-  if (value == nullptr)
-    throw std::runtime_error(std::string("missing ") + key);
-  return *value;
-}
-
-std::uint32_t Positive(const json::Value& object, const char* key) {
-  const std::size_t value = Member(object, key).as_size(0);
-  if (value == 0 || value > std::numeric_limits<std::int32_t>::max())
-    throw std::runtime_error(std::string(key) + " is not a positive integer");
-  return static_cast<std::uint32_t>(value);
-}
-
-float PositiveReal(const json::Value& object, const char* key) {
-  const double value = Member(object, key).as_double(0.0);
-  if (!std::isfinite(value) || value <= 0.0)
-    throw std::runtime_error(std::string(key) + " is not a positive number");
-  return static_cast<float>(value);
-}
-
-void Require(bool condition, const char* message) {
-  if (!condition)
-    throw std::runtime_error(message);
-}
 
 Config ParseOrThrow(std::string_view text) {
   const json::Value root = json::parse(text);

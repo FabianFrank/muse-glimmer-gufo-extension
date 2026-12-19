@@ -1,5 +1,7 @@
 #include "hip/packed_gemv.hpp"
 
+#include <utility>
+
 #include "hip/device.hip.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -115,36 +117,11 @@ bool LaunchPackedGemv(const DeviceMatrix& w, const DeviceActivations& x,
   if (rows == 0 || rows > kMaxGemvRows || w.rows == 0 || w.cols == 0 ||
       w.cols % (2 * kGroup) != 0)
     return false;
-  // Other widths run as several passes, one per set bit; a row's result
-  // is the same in either.
-  std::uint32_t done = 0;
-  for (const std::uint32_t width : {16U, 8U, 4U, 2U, 1U}) {
-    if ((rows & width) == 0)
-      continue;
-    const DeviceActivations part{
-        .codes = x.codes + std::size_t{done} * (w.cols / 4),
-        .sums = x.sums + std::size_t{done} * (w.cols / kGroup),
-        .scale = x.scale + done};
-    float* out = y + std::size_t{done} * w.rows;
-    switch (width) {
-      case 16:
-        Launch<16>(w, part, out, stream);
-        break;
-      case 8:
-        Launch<8>(w, part, out, stream);
-        break;
-      case 4:
-        Launch<4>(w, part, out, stream);
-        break;
-      case 2:
-        Launch<2>(w, part, out, stream);
-        break;
-      default:
-        Launch<1>(w, part, out, stream);
-        break;
-    }
-    done += width;
-  }
+  const auto launch = [&]<std::size_t... kWidth>(
+                          std::index_sequence<kWidth...>) {
+    ((rows == kWidth + 1 ? Launch<kWidth + 1>(w, x, y, stream) : void()), ...);
+  };
+  launch(std::make_index_sequence<kMaxGemvRows>{});
   return true;
 }
 

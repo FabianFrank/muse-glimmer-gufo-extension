@@ -241,4 +241,11 @@ bool LaunchPackedGemm(const DeviceMatrix& w, const DeviceActivations& x,
   return true;
 }
 
+void Project(const DeviceMatrix& w, const DeviceActivations& x, float* y,
+             std::uint32_t rows, hipStream_t stream) {
+  if (!(rows <= kMaxGemvRows ? LaunchPackedGemv(w, x, y, rows, stream)
+                             : LaunchPackedGemm(w, x, y, rows, stream)))
+    throw std::logic_error("muse_glimmer: unsupported projection");
+}
+
 }  // namespace gufo::models::muse_glimmer::rocm

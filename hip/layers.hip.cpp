@@ -15,7 +15,7 @@ constexpr std::uint32_t kGroupsPerWave = kMaxNormColumns / kGroup / kWaves;
 __global__ void __launch_bounds__(kThreads)
     EmbedKernel(const std::uint32_t* codes, const std::uint16_t* scales,
                 const std::uint16_t* offsets, const std::int32_t* tokens,
-                float* x, std::uint32_t cols, float eps) {
+                float* x, std::uint32_t cols, float eps, bool normalize) {
   __shared__ float scratch[kWaves];
   const std::uint32_t lane = threadIdx.x % kLanes;
   const std::uint32_t wave = threadIdx.x / kLanes;
@@ -42,7 +42,8 @@ __global__ void __launch_bounds__(kThreads)
       }
     }
   }
-  const float scale = 1.0F / sqrtf(BlockSum(squares, scratch) / cols + eps);
+  const float scale =
+      normalize ? 1.0F / sqrtf(BlockSum(squares, scratch) / cols + eps) : 1.0F;
 #pragma unroll
   for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
     const std::uint32_t g = wave + n * kWaves;
@@ -212,7 +213,7 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
   constexpr std::uint32_t kQuarters = kHeadDim / kLanes;
   const std::uint32_t row = blockIdx.x;
   const std::uint32_t lane = threadIdx.x % kLanes;
-  const std::uint32_t heads = a.kv_heads * kShare;
+  const std::uint32_t heads = a.heads;
   const std::uint32_t position = a.first_position + row;
   const std::size_t tile = position / kKeyTile % a.cache.ring_tiles;
   const std::uint32_t slot = position % kKeyTile;
@@ -253,9 +254,10 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
         // qk_scale / sqrt(128) * log2(e): scores then exponentiate base 2.
         scale *= a.qk_scale * (1.44269504F / 11.3137085F);
       }
+      const float* gain = query ? a.q_gain : a.k_gain;
 #pragma unroll
       for (std::uint32_t e = 0; e < kQuarters; ++e)
-        c[e] *= scale;
+        c[e] *= gain != nullptr ? scale * gain[lane + 32 * e] : scale;
 #pragma unroll
       for (std::uint32_t e = 0; e < 2; ++e) {
         const float low = c[e];
@@ -300,12 +302,13 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
 }  // namespace
 
 void EmbedTokens(const DeviceMatrix& embedding, const std::int32_t* tokens,
-                 float* x, std::uint32_t rows, float eps, hipStream_t stream) {
+                 float* x, std::uint32_t rows, float eps, hipStream_t stream,
+                 bool normalize) {
   if (embedding.cols > kMaxNormColumns)
     throw std::invalid_argument("EmbedTokens: row too wide");
   EmbedKernel<<<rows, kThreads, 0, stream>>>(embedding.codes, embedding.scale,
                                              embedding.offset, tokens, x,
-                                             embedding.cols, eps);
+                                             embedding.cols, eps, normalize);
   CheckLaunch("EmbedTokens");
 }
 

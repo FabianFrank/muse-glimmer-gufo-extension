@@ -1,0 +1,47 @@
+#ifndef GUFO_MODELS_MUSE_GLIMMER_TENSOR_FILES_HPP_
+#define GUFO_MODELS_MUSE_GLIMMER_TENSOR_FILES_HPP_
+
+#include <cstdint>
+#include <filesystem>
+#include <gufo/ext/platform/mapped_file.hpp>
+#include <gufo/ext/safetensors.hpp>
+#include <initializer_list>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "weights.hpp"
+
+namespace gufo::models::muse_glimmer {
+
+/// The tensors of a directory with a `model.safetensors.index.json`. Every
+/// getter throws std::runtime_error when the tensor is absent or differs in
+/// type or shape.
+class TensorFiles {
+public:
+  /// The mapped files go to `shards`, which the views point into.
+  TensorFiles(const std::filesystem::path& directory,
+              std::vector<platform::ReadOnlyMappedFile>* shards);
+
+  [[nodiscard]] const std::uint8_t* Get(
+      const std::string& name, safetensors::Dtype dtype,
+      std::initializer_list<std::uint64_t> shape) const;
+  /// `name`.weight_packed, .weight_scale and .weight_offset.
+  [[nodiscard]] PackedMatrix Packed(const std::string& name, std::uint32_t rows,
+                                    std::uint32_t cols) const;
+  /// The bfloat16 vector `name`.weight, plus `shift`.
+  [[nodiscard]] std::vector<float> Norm(const std::string& name,
+                                        std::uint32_t size, float shift) const;
+
+private:
+  struct Entry {
+    const std::uint8_t* data;
+    safetensors::Dtype dtype;
+    std::vector<std::uint64_t> shape;
+  };
+  std::unordered_map<std::string, Entry> entries_;
+};
+
+}  // namespace gufo::models::muse_glimmer
+
+#endif  // GUFO_MODELS_MUSE_GLIMMER_TENSOR_FILES_HPP_

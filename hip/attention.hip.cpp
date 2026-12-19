@@ -1,109 +1,23 @@
+#include "hip/attend.hip.hpp"
 #include "hip/device.hip.hpp"
 #include "hip/layers.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
 
-using v8f = float __attribute__((ext_vector_type(8)));
-using v16h = _Float16 __attribute__((ext_vector_type(16)));
-
-constexpr std::uint32_t kSlices = kHeadDim / 16;
-constexpr std::uint32_t kTileValues = kKeyTile * kHeadDim;
 /// A partial: each head's maximum and sum, then [head][dim] values.
 constexpr std::uint32_t kPartialHead = 2 * kShare;
 constexpr std::uint32_t kPartialFloats = kPartialHead + kShare * kHeadDim;
 
-__device__ __forceinline__ v16h Load(const std::uint16_t* at) {
-  const auto* source = reinterpret_cast<const uint4*>(at);
-  const uint4 parts[2] = {source[0], source[1]};
-  v16h out;
-  __builtin_memcpy(&out, parts, sizeof(out));
-  return out;
-}
-
-/// Running softmax of the 16 queries of one token and KV head: lane `sub`
-/// (twice per wave) holds query head `sub`, and element l of values[d] is
-/// component 16 d + 2 l + half.
-struct State {
-  float top;
-  float sum;
-  v8f values[kSlices];
-};
-
-/// Attends positions [from, to) and those only.
-__device__ __forceinline__ State Attend(const AttentionArgs& a,
-                                        std::uint32_t row, std::uint32_t kv,
-                                        std::uint32_t from, std::uint32_t to) {
-  const std::uint32_t lane = threadIdx.x % kLanes;
-  const std::uint32_t sub = lane % 16;
-  const std::uint32_t half = lane / 16;
-  State st;
-  st.top = -INFINITY;
-  st.sum = 0.0F;
-  v16h query[kSlices];
+__device__ __forceinline__ State AttendRow(const AttentionArgs& a,
+                                           std::uint32_t row, std::uint32_t kv,
+                                           std::uint32_t from,
+                                           std::uint32_t to) {
   const std::uint16_t* q =
-      a.q + ((std::size_t{row} * a.kv_heads + kv) * kShare + sub) * kHeadDim;
-#pragma unroll
-  for (std::uint32_t d = 0; d < kSlices; ++d) {
-    st.values[d] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-    query[d] = Load(q + d * 16);
-  }
-  for (std::uint32_t tile = from / kKeyTile; tile * kKeyTile < to; ++tile) {
-    const std::size_t base =
-        (std::size_t{tile % a.cache.ring_tiles} * a.kv_heads + kv) *
-        kTileValues;
-    const std::uint16_t* k = a.cache.k + base + sub * kHeadDim;
-    const std::uint16_t* v = a.cache.v + base + sub * kKeyTile;
-    v8f score{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-#pragma unroll
-    for (std::uint32_t d = 0; d < kSlices; ++d)
-      score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(Load(k + d * 16),
-                                                         query[d], score);
-    // Element l is the score of key 2 l + half for head `sub`.
-    float top = st.top;
-#pragma unroll
-    for (std::uint32_t l = 0; l < 8; ++l) {
-      const std::uint32_t key = tile * kKeyTile + 2 * l + half;
-      if (key < from || key >= to)
-        score[l] = -INFINITY;
-      top = fmaxf(top, score[l]);
-    }
-    top = fmaxf(top, __shfl_xor(top, 16, 32));
-    const float decay = __builtin_amdgcn_exp2f(st.top - top);
-    st.top = top;
-    _Float16 mine[8];
-    float sum = 0.0F;
-#pragma unroll
-    for (std::uint32_t l = 0; l < 8; ++l) {
-      const float p = __builtin_amdgcn_exp2f(score[l] - top);
-      sum += p;
-      mine[l] = static_cast<_Float16>(p);
-    }
-    sum += __shfl_xor(sum, 16, 32);
-    st.sum = fmaf(st.sum, decay, sum);
-    v16h weights;
-#pragma unroll
-    for (std::uint32_t n = 0; n < 4; ++n) {
-      std::uint32_t own;
-      __builtin_memcpy(&own, &mine[2 * n], 4);
-      const auto other =
-          static_cast<std::uint32_t>(__shfl_xor(static_cast<int>(own), 16, 32));
-      const std::uint32_t even = half == 0 ? own : other;
-      const std::uint32_t odd = half == 0 ? other : own;
-      const std::uint32_t words[2] = {(even & 0xFFFFU) | (odd << 16),
-                                      (even >> 16) | (odd & 0xFFFF0000U)};
-      _Float16 four[4];
-      __builtin_memcpy(four, words, 8);
-#pragma unroll
-      for (std::uint32_t i = 0; i < 4; ++i)
-        weights[4 * n + i] = four[i];
-    }
-#pragma unroll
-    for (std::uint32_t d = 0; d < kSlices; ++d)
-      st.values[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-          Load(v + d * 16 * kKeyTile), weights, st.values[d] * decay);
-  }
-  return st;
+      a.q + ((std::size_t{row} * a.kv_heads + kv) * kShare +
+             threadIdx.x % kLanes % 16) *
+                kHeadDim;
+  return Attend(a.cache, a.kv_heads, q, kv, from, to);
 }
 
 __device__ __forceinline__ std::uint32_t FirstKey(const AttentionArgs& a,
@@ -142,7 +56,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     return;
   }
-  const State st = Attend(a, row, kv, from, to);
+  const State st = AttendRow(a, row, kv, from, to);
   if (lane < 16) {
     out[sub] = st.top;
     out[kShare + sub] = st.sum;
@@ -196,7 +110,7 @@ __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
   const std::uint32_t row = task % a.rows;
   const std::uint32_t kv = task / a.rows;
   const std::uint32_t position = a.first_position + row;
-  const State st = Attend(a, row, kv, FirstKey(a, position), position + 1);
+  const State st = AttendRow(a, row, kv, FirstKey(a, position), position + 1);
   const std::size_t base =
       ((std::size_t{row} * a.kv_heads + kv) * kShare + lane % 16) * kHeadDim;
 #pragma unroll
