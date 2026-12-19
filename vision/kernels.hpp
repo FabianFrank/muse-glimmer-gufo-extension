@@ -43,10 +43,21 @@ void LayerNorm(const float* x, const float* gain, const float* bias, float eps,
                hipStream_t stream);
 
 /// out[row][m] = sum over k of half[row][k] weights[m][k], with binary16
-/// weights and FP32 sums. `m` and `k` are multiples of kGemmTile.
+/// weights and FP32 sums. `m` and `k` are multiples of kGemmTile. Weights are
+/// stored by rocm::GroupRows in units of kGemmTile columns.
 void Multiply(const std::uint16_t* weights, const std::uint16_t* half,
               float* out, std::uint32_t count, std::uint32_t m, std::uint32_t k,
               hipStream_t stream);
+
+/// x[row][m] += Multiply + bias.
+void MultiplyAdd(const std::uint16_t* weights, const float* bias,
+                 const std::uint16_t* half, float* x, std::uint32_t count,
+                 std::uint32_t m, std::uint32_t k, hipStream_t stream);
+/// out[row][m] = gelu(Multiply + bias), binary16; `bias` may be null.
+void MultiplyGelu(const std::uint16_t* weights, const float* bias,
+                  const std::uint16_t* half, std::uint16_t* out,
+                  std::uint32_t count, std::uint32_t m, std::uint32_t k,
+                  hipStream_t stream);
 
 /// Queries and keys [heads][slots][kHeadDim] and values
 /// [heads][kHeadDim][slots], binary16.
@@ -70,12 +81,6 @@ void Attend(const AttentionRows& rows, const std::uint32_t* order,
             const uint2* windows, std::uint16_t* half, std::uint32_t heads,
             hipStream_t stream);
 
-/// x += y + bias.
-void AddRows(const float* y, const float* bias, float* x, std::uint32_t count,
-             std::uint32_t width, hipStream_t stream);
-/// half = gelu(x + bias); `bias` may be null.
-void Gelu(const float* x, const float* bias, std::uint16_t* half,
-          std::uint32_t count, std::uint32_t width, hipStream_t stream);
 /// Token rows [count][width * merge^2] of tokens `first` onwards: column
 /// d * merge^2 + s is column d of the token's patch s. `slots` gives each
 /// raster patch's slot.

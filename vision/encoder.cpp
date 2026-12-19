@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "hip/packed_gemv.hpp"
 #include "vision/geometry.hpp"
 #include "vision/kernels.hpp"
 #include "vision/prompt.hpp"
@@ -77,6 +78,15 @@ std::uint32_t PaddedColumns(std::uint32_t columns) {
         static_cast<std::uint16_t>(_cvtss_sh(in[i], _MM_FROUND_TO_NEAREST_INT));
 }
 
+/// Binary16 rows as Multiply takes them.
+Buffer UploadGrouped(const std::vector<std::uint16_t>& rows, std::size_t cols) {
+  std::vector<std::uint16_t> grouped(rows.size());
+  rocm::GroupRows(reinterpret_cast<const std::uint8_t*>(rows.data()),
+                  reinterpret_cast<std::uint8_t*>(grouped.data()),
+                  rows.size() / cols, cols / kGemmTile, 2 * kGemmTile);
+  return Upload(grouped);
+}
+
 /// The rows of matrices of equal width, one after the other, as binary16.
 template<class Matrix>
 Buffer UploadHalf(std::initializer_list<const Matrix*> parts) {
@@ -102,7 +112,7 @@ Buffer UploadHalf(std::initializer_list<const Matrix*> parts) {
     workers.clear();
     at += part->rows * cols;
   }
-  return Upload(half);
+  return UploadGrouped(half, cols);
 }
 
 struct Norm {
@@ -127,7 +137,7 @@ struct Encoder::Device {
     std::vector<std::uint16_t> rows(std::size_t{config.hidden_size} * padded);
     for (std::size_t r = 0; r < config.hidden_size; ++r)
       Narrow(w.patch.data() + r * values, rows.data() + r * padded, values);
-    patch = Upload(rows);
+    patch = UploadGrouped(rows, padded);
     positions = Upload(w.positions);
     norm_pre = Norm(w.norm_pre);
     norm_post = Norm(w.norm_post);
@@ -361,23 +371,22 @@ std::unique_ptr<Encoder::Embedding> Encoder::Encode(const core::Image& image,
            c.full[l] != 0 ? nullptr : windows_at.As<const uint2>(), half,
            c.num_heads, d.stream);
     passes(slots, [&](std::uint32_t first, std::uint32_t count) {
-      Multiply(layer.o.As<const std::uint16_t>(), half + first * width, wide,
-               count, c.hidden_size, c.hidden_size, d.stream);
-      AddRows(wide, layer.o_bias.As<const float>(), x + first * width, count,
-              c.hidden_size, d.stream);
+      MultiplyAdd(layer.o.As<const std::uint16_t>(),
+                  layer.o_bias.As<const float>(), half + first * width,
+                  x + first * width, count, c.hidden_size, c.hidden_size,
+                  d.stream);
     });
     LayerNorm(x, layer.norm2.gain.As<const float>(),
               layer.norm2.bias.As<const float>(), c.norm_eps, half, slots,
               c.hidden_size, d.stream);
     passes(slots, [&](std::uint32_t first, std::uint32_t count) {
-      Multiply(layer.up.As<const std::uint16_t>(), half + first * width, wide,
-               count, c.ffn_size, c.hidden_size, d.stream);
-      Gelu(wide, layer.up_bias.As<const float>(), wide_half, count, c.ffn_size,
-           d.stream);
-      Multiply(layer.down.As<const std::uint16_t>(), wide_half, wide, count,
-               c.hidden_size, c.ffn_size, d.stream);
-      AddRows(wide, layer.down_bias.As<const float>(), x + first * width, count,
-              c.hidden_size, d.stream);
+      MultiplyGelu(layer.up.As<const std::uint16_t>(),
+                   layer.up_bias.As<const float>(), half + first * width,
+                   wide_half, count, c.ffn_size, c.hidden_size, d.stream);
+      MultiplyAdd(layer.down.As<const std::uint16_t>(),
+                  layer.down_bias.As<const float>(), wide_half,
+                  x + first * width, count, c.hidden_size, c.ffn_size,
+                  d.stream);
     });
     observe();
     if (control.between && l + 1 < c.num_layers) {
@@ -397,12 +406,12 @@ std::unique_ptr<Encoder::Embedding> Encoder::Encode(const core::Image& image,
     MergePatches(half, slots_at.As<const std::uint32_t>(), geometry.width,
                  c.merge_size, wide_half, first, count, c.hidden_size,
                  d.stream);
-    Multiply(d.adapter_in.As<const std::uint16_t>(), wide_half, wide, count,
-             c.adapter_size, c.MergedSize(), d.stream);
-    Gelu(wide, nullptr, wide_half, count, c.adapter_size, d.stream);
-    Multiply(d.adapter_out.As<const std::uint16_t>(), wide_half, wide, count,
-             c.adapter_size, c.adapter_size, d.stream);
-    Gelu(wide, nullptr, wide_half, count, c.adapter_size, d.stream);
+    // `wide` holds binary16 rows here: a product cannot write over its input.
+    auto* const between = d.wide.As<std::uint16_t>();
+    MultiplyGelu(d.adapter_in.As<const std::uint16_t>(), nullptr, wide_half,
+                 between, count, c.adapter_size, c.MergedSize(), d.stream);
+    MultiplyGelu(d.adapter_out.As<const std::uint16_t>(), nullptr, between,
+                 wide_half, count, c.adapter_size, c.adapter_size, d.stream);
     Multiply(d.projection.As<const std::uint16_t>(), wide_half, wide, count,
              c.output_size, c.adapter_size, d.stream);
     RmsNorm(wide, c.output_eps, out->data_ + std::size_t{first} * c.output_size,
