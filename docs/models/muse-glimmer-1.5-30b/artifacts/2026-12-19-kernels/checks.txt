@@ -1,0 +1,29 @@
+== drafter, 40 positions
+157 + 320 tokens: matching prefix 9.18 float, 9.30 INT8, 9.20 GPU; equal proposals of 600: float and INT8 555, INT8 and GPU 562
+172 + 114 tokens: matching prefix 5.22 float, 5.50 INT8, 5.65 GPU; equal proposals of 600: float and INT8 538, INT8 and GPU 562
+154 + 202 tokens: matching prefix 1.70 float, 1.70 INT8, 1.77 GPU; equal proposals of 600: float and INT8 486, INT8 and GPU 381
+== vision encoder against transformers
+cpu: 1204 x 840 pixels, 1290 tokens, prepared in 54.8 ms
+  largest pixel difference 0.000 of 255
+  layers 5.3e-07 5.2e-07 7.3e-07 6.8e-07 6.5e-07 6.3e-07 6.2e-07 6.4e-07 6.6e-07 6.8e-07 6.8e-07 6.8e-07 6.7e-07 6.6e-07 6.7e-07 6.8e-07 7.0e-07 7.1e-07 7.2e-07 7.4e-07 7.6e-07 8.0e-07 8.5e-07 9.1e-07 9.6e-07 1.0e-06 1.0e-06 1.1e-06 1.2e-06 1.2e-06 1.3e-06 1.5e-06 3.3e-06 5.5e-06 3.0e-05 3.4e-05 3.5e-05 3.5e-05 3.4e-05 3.4e-05 3.1e-05 3.0e-05 2.8e-05 2.7e-05 2.6e-05 2.6e-05 2.7e-05 2.9e-05 2.8e-05 4.0e-05 6.1e-05
+  rows 7.42e-05
+gpu: 1204 x 840 pixels, 1290 tokens, prepared in 55.7 ms
+  largest pixel difference 0.000 of 255
+  layers 3.7e-04 3.4e-04 7.3e-04 6.6e-04 6.5e-04 6.1e-04 5.9e-04 5.9e-04 6.0e-04 6.0e-04 6.0e-04 5.9e-04 5.8e-04 5.6e-04 5.6e-04 5.6e-04 5.6e-04 5.7e-04 5.8e-04 5.9e-04 6.0e-04 6.4e-04 6.7e-04 7.2e-04 7.5e-04 7.9e-04 8.1e-04 8.4e-04 8.7e-04 8.9e-04 9.2e-04 1.1e-03 2.1e-03 3.2e-03 1.5e-02 1.7e-02 1.7e-02 1.7e-02 1.6e-02 1.6e-02 1.5e-02 1.5e-02 1.4e-02 1.3e-02 1.3e-02 1.3e-02 1.3e-02 1.5e-02 1.5e-02 2.4e-02 3.8e-02
+  rows 3.21e-02
+== images and prompt cache, served
+ok   plain: one image
+ok   plain: second turn, 491 of 508 tokens reused
+ok   plain: another image of the same size
+ok   plain: two images
+ok   plain: beside another chat
+ok   drafted: one image
+ok   drafted: second turn, 491 of 508 tokens reused
+ok   drafted: another image of the same size
+ok   drafted: two images
+ok   drafted: beside another chat
+ok   the same reply with and without drafting
+ok   long prompt: 0 of 14570 tokens reused
+ok   second turn: 14570 of 14617 tokens reused
+ok   same prompt again: 14570 of 14570 tokens reused
+ok   after a restart: 14570 of 14570 tokens reused

@@ -13,13 +13,13 @@ using v8i = int __attribute__((ext_vector_type(8)));
 constexpr int kBlock = static_cast<int>(kThreads);
 constexpr int kRows = static_cast<int>(kRowGroup);  // weight rows of a block
 constexpr int kTokens = 128;  // activation rows of a block
-constexpr int kStage = 128;   // columns staged at a time, half a scale group
+constexpr int kStage = 32;    // columns staged at a time
+constexpr int kStages = static_cast<int>(kGroup) / kStage;  // of a scale group
 constexpr int kRowTiles = 2;  // 16-row tiles of a wave; four waves of rows
 constexpr int kTokTiles = 4;  // 16-token tiles of a wave; two of tokens
-constexpr int kCodeChunks = kStage / 32;  // 16-byte chunks of a staged row
+// 16-byte chunks of a stage: one of a weight row, two of an activation row.
 constexpr int kActChunks = kStage / 16;
-constexpr int kCodePer = kRows * kCodeChunks / kBlock;  // per thread
-constexpr int kActPer = kTokens * kActChunks / kBlock;
+static_assert(kRows <= kBlock && kTokens * kActChunks == kBlock);
 
 /// Block (row group, token tile) computes that group of weight rows for tokens
 /// [token0, +128). Each wave holds 32 rows by 64 tokens.
@@ -28,13 +28,14 @@ __launch_bounds__(kBlock) __global__
                     const float* __restrict__ x_sums,
                     const float* __restrict__ x_scales, int cols, int batch,
                     int row_blocks, int tok_blocks, int sweep) {
-  __shared__ uint4 s_codes[kRows][kCodeChunks];
-  __shared__ uint4 s_acts[kTokens][kActChunks];
-  __shared__ float2 s_scale[kRows];  // scale, scale * offset
-  __shared__ float s_sum[kTokens];
-  // Chunks are permuted so a read of one chunk of 8 rows covers every bank.
-  const auto code_at = [](int row, int c) { return c ^ ((row >> 1) & 3); };
-  const auto act_at = [](int token, int c) { return c ^ (token & 7); };
+  // Two stages: one in use while the next is written. The scales and sums of a
+  // group take turns the same way.
+  __shared__ uint4 s_codes[2][kRows];
+  __shared__ uint4 s_acts[2][kTokens][kActChunks];
+  __shared__ float2 s_scale[2][kRows];  // scale, scale * offset
+  __shared__ float s_sum[2][kTokens];
+  // Chunks are permuted so that reads of neighbouring rows spread over banks.
+  const auto act_at = [](int token, int c) { return c ^ (token & 1); };
 
   const int index = static_cast<int>(blockIdx.x);
   const int strip = index / (row_blocks * sweep);
@@ -53,60 +54,38 @@ __launch_bounds__(kBlock) __global__
   const int groups = cols / 256;
   const int stages = cols / kStage;
 
-  uint4 code[kCodePer];
-  uint4 act[kActPer];
-  float2 scale = make_float2(0.0F, 0.0F);
-  float sum = 0.0F;
+  // This thread's share of the next stage. Rows past the end repeat the last
+  // one; their results are not stored.
+  const int code_row = min(tid, w.tall - 1);
+  const int act_row = min(token0 + tid / kActChunks, batch - 1);
+  const int sum_row = min(token0 + min(tid, kTokens - 1), batch - 1);
+  uint4 code;
+  uint4 act;
+  float2 scale;
+  float sum;
   const auto fetch = [&](int stage) {
-#pragma unroll
-    for (int p = 0; p < kCodePer; ++p) {
-      const int i = p * kBlock + tid;
-      const int row = min(i / kCodeChunks, w.tall - 1);
-      code[p] = w.codes[(std::size_t(stage / 2) * w.tall + row) * 8 +
-                        stage % 2 * kCodeChunks + i % kCodeChunks];
-    }
-#pragma unroll
-    for (int p = 0; p < kActPer; ++p) {
-      const int i = p * kBlock + tid;
-      const int token = token0 + i / kActChunks;
-      act[p] = token < batch ? x[std::size_t(token) * (cols / 16) +
-                                 stage * kActChunks + i % kActChunks]
-                             : make_uint4(0, 0, 0, 0);
-    }
-    if (stage % 2 == 0) {
-      const int g = stage / 2;
-      if (tid < kRows) {
-        scale = make_float2(0.0F, 0.0F);
-        if (tid < w.tall) {
-          scale.x = Half(w.scale[g * w.tall + tid]);
-          scale.y = scale.x * Half(w.offset[g * w.tall + tid]);
-        }
-      }
-      if (tid < kTokens) {
-        sum = token0 + tid < batch
-                  ? x_sums[std::size_t(token0 + tid) * groups + g]
-                  : 0.0F;
-      }
+    const int g = stage / kStages;
+    code = w.codes[(std::size_t(g) * w.tall + code_row) * kStages +
+                   stage % kStages];
+    act = x[std::size_t(act_row) * (cols / 16) + stage * kActChunks +
+            tid % kActChunks];
+    if (stage % kStages == 0) {
+      scale.x = Half(w.scale[g * w.tall + code_row]);
+      scale.y = scale.x * Half(w.offset[g * w.tall + code_row]);
+      sum = x_sums[std::size_t(sum_row) * groups + g];
     }
   };
   const auto commit = [&](int stage) {
-#pragma unroll
-    for (int p = 0; p < kCodePer; ++p) {
-      const int i = p * kBlock + tid;
-      const int row = i / kCodeChunks;
-      s_codes[row][code_at(row, i % kCodeChunks)] = code[p];
-    }
-#pragma unroll
-    for (int p = 0; p < kActPer; ++p) {
-      const int i = p * kBlock + tid;
-      const int token = i / kActChunks;
-      s_acts[token][act_at(token, i % kActChunks)] = act[p];
-    }
-    if (stage % 2 == 0) {
+    if (tid < kRows)
+      s_codes[stage % 2][tid] = code;
+    const int token = tid / kActChunks;
+    s_acts[stage % 2][token][act_at(token, tid % kActChunks)] = act;
+    if (stage % kStages == 0) {
+      const int g = stage / kStages;
       if (tid < kRows)
-        s_scale[tid] = scale;
+        s_scale[g % 2][tid] = scale;
       if (tid < kTokens)
-        s_sum[tid] = sum;
+        s_sum[g % 2][tid] = sum;
     }
   };
 
@@ -125,53 +104,53 @@ __launch_bounds__(kBlock) __global__
   }
 
   fetch(0);
+  commit(0);
+  fetch(1);
   for (int stage = 0; stage < stages; ++stage) {
-    commit(stage);
     __syncthreads();
     if (stage + 1 < stages)
-      fetch(stage + 1);
+      commit(stage + 1);
+    if (stage + 2 < stages)
+      fetch(stage + 2);
     // Keeps those loads ahead of the matrix work instead of sunk below it.
     __builtin_amdgcn_sched_barrier(0);
+    // 32 columns of 16 rows: the even and odd nibbles of four words, in the
+    // byte order of the activation codes.
+    v4i a[kRowTiles][2];
 #pragma unroll
-    for (int c = 0; c < kCodeChunks; ++c) {
-      // 32 columns of 16 rows: the even and odd nibbles of four words, in
-      // the byte order of the activation codes.
-      v4i a[kRowTiles][2];
+    for (int i = 0; i < kRowTiles; ++i) {
+      const uint4 word = s_codes[stage % 2][wave_row + i * 16 + sub];
+      constexpr std::uint32_t kLow = 0x0F0F0F0FU;
+      a[i][0] = v4i{int(word.x & kLow), int((word.x >> 4) & kLow),
+                    int(word.y & kLow), int((word.y >> 4) & kLow)};
+      a[i][1] = v4i{int(word.z & kLow), int((word.z >> 4) & kLow),
+                    int(word.w & kLow), int((word.w >> 4) & kLow)};
+    }
 #pragma unroll
-      for (int i = 0; i < kRowTiles; ++i) {
-        const int row = wave_row + i * 16 + sub;
-        const uint4 word = s_codes[row][code_at(row, c)];
-        constexpr std::uint32_t kLow = 0x0F0F0F0FU;
-        a[i][0] = v4i{int(word.x & kLow), int((word.x >> 4) & kLow),
-                      int(word.y & kLow), int((word.y >> 4) & kLow)};
-        a[i][1] = v4i{int(word.z & kLow), int((word.z >> 4) & kLow),
-                      int(word.w & kLow), int((word.w >> 4) & kLow)};
-      }
+    for (int j = 0; j < kTokTiles; ++j) {
+      const int token = wave_tok + j * 16 + sub;
 #pragma unroll
-      for (int j = 0; j < kTokTiles; ++j) {
-        const int token = wave_tok + j * 16 + sub;
+      for (int h = 0; h < 2; ++h) {
+        const uint4 q = s_acts[stage % 2][token][act_at(token, h)];
+        const v4i b{int(q.x), int(q.y), int(q.z), int(q.w)};
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const uint4 q = s_acts[token][act_at(token, 2 * c + h)];
-          const v4i b{int(q.x), int(q.y), int(q.z), int(q.w)};
-#pragma unroll
-          for (int i = 0; i < kRowTiles; ++i)
-            acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                false, a[i][h], true, b, acc[i][j], false);
-        }
+        for (int i = 0; i < kRowTiles; ++i)
+          acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+              false, a[i][h], true, b, acc[i][j], false);
       }
     }
-    if (stage % 2 == 1) {
+    if (stage % kStages == kStages - 1) {
+      const int g = stage / kStages;
       // Element l of a lane is row 2 l + half, token `sub` of the tile.
       float token_sum[kTokTiles];
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j)
-        token_sum[j] = s_sum[wave_tok + j * 16 + sub];
+        token_sum[j] = s_sum[g % 2][wave_tok + j * 16 + sub];
 #pragma unroll
       for (int i = 0; i < kRowTiles; ++i) {
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          const float2 s = s_scale[wave_row + i * 16 + 2 * l + half];
+          const float2 s = s_scale[g % 2][wave_row + i * 16 + 2 * l + half];
 #pragma unroll
           for (int j = 0; j < kTokTiles; ++j) {
             total[i][j][l] = fmaf(static_cast<float>(acc[i][j][l]), s.x,
@@ -181,7 +160,6 @@ __launch_bounds__(kBlock) __global__
         }
       }
     }
-    __syncthreads();
   }
 
   // Transposed through LDS, so a wave stores 32 outputs of one token at once:

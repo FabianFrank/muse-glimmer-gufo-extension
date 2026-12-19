@@ -18,11 +18,11 @@ Served, 400 tokens per reply
 
 | Reply | Plain | DFlash2 |
 | --- | ---: | ---: |
-| Code | 14.9 tok/s | 53.1 tok/s |
-| Maths | 14.9 tok/s | 52.0 tok/s |
-| Prose | 14.9 tok/s | 21.9 tok/s |
+| Code | 15.2 tok/s | 87.3 tok/s |
+| Maths | 15.2 tok/s | 88.8 tok/s |
+| Prose | 15.2 tok/s | 26.0 tok/s |
 
-Prompts are read at 730 tok/s.
+Prompts are read at 748 tok/s.
 
 Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 [Report bugs here](https://github.com/franzmoca/muse-glimmer-gufo-extension/issues).

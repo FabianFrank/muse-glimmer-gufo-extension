@@ -1,0 +1,33 @@
+== before E8
+ok   code, greedy: 14.9 tok/s plain, 52.9 drafted
+ok   code, sampled: 14.9 tok/s plain, 48.1 drafted
+ok   maths, greedy: 14.9 tok/s plain, 51.9 drafted
+ok   maths, sampled: 14.9 tok/s plain, 41.7 drafted
+ok   prose, greedy: 14.9 tok/s plain, 21.9 drafted
+ok   prose, sampled: 14.9 tok/s plain, 19.4 drafted
+ok   reasoning: 14.9 tok/s plain, 50.6 drafted
+ok   JSON schema: 14.8 tok/s plain, 51.9 drafted
+ok   code beside prose: 14.4 tok/s plain, 46.6 drafted
+ok   prose beside code: 14.4 tok/s plain, 17.2 drafted
+== E8 to E12
+ok   code, greedy: 15.2 tok/s plain, 87.3 drafted
+ok   code, sampled: 15.2 tok/s plain, 66.2 drafted
+ok   maths, greedy: 15.2 tok/s plain, 88.8 drafted
+ok   maths, sampled: 15.2 tok/s plain, 56.5 drafted
+ok   prose, greedy: 15.2 tok/s plain, 26.0 drafted
+ok   prose, sampled: 15.2 tok/s plain, 26.5 drafted
+ok   reasoning: 15.2 tok/s plain, 74.3 drafted
+ok   JSON schema: 15.2 tok/s plain, 77.2 drafted
+ok   code beside prose: 14.9 tok/s plain, 74.8 drafted
+ok   prose beside code: 14.9 tok/s plain, 24.3 drafted
+== E8 to E12 with the old draft costs
+ok   code, greedy: 15.2 tok/s plain, 82.3 drafted
+ok   code, sampled: 15.2 tok/s plain, 61.4 drafted
+ok   maths, greedy: 15.2 tok/s plain, 79.8 drafted
+ok   maths, sampled: 15.2 tok/s plain, 54.1 drafted
+ok   prose, greedy: 15.2 tok/s plain, 24.6 drafted
+ok   prose, sampled: 15.2 tok/s plain, 25.7 drafted
+ok   reasoning: 15.2 tok/s plain, 69.9 drafted
+ok   JSON schema: 15.2 tok/s plain, 78.2 drafted
+ok   code beside prose: 14.9 tok/s plain, 77.6 drafted
+ok   prose beside code: 14.9 tok/s plain, 21.3 drafted

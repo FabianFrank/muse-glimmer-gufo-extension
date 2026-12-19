@@ -15,3 +15,10 @@ Built on Gufo v0.43.0 (`59699ad02`); needs extension API 0.3.116 or later.
   to eight requests decoding together, and prompt reuse from memory and disk.
 * **drafting:** DFlash2, with the same replies as without.
 * **vision:** image input, with the encoder from the model's directory.
+
+### Performance
+
+* **drafting:** a draft takes 11 ms instead of 27, and checking 16 tokens 70 ms
+  instead of 140: 87 tok/s for code, from 53.
+* **prefill:** about 4% faster.
+* **vision:** images encode about 20% faster.

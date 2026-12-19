@@ -38,7 +38,7 @@ something the API lacks, change upstream Gufo first: one small PR with its
 ## Model files
 
 Read Meta's packed INT4 safetensors as they are. Don't convert, repack or
-requantize them.
+requantize them. Uploading may reorder their values in device memory (E8).
 
 ## Correctness
 

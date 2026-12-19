@@ -14,6 +14,10 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E7 | Text model against transformers on 8,192-token texts | as close as transformers is to itself; the trained rounding costs 0.027 nats on code | analysis |
 | E8 | Matrix cores and a grouped weight layout for 1 to 16 rows | 16 rows 139 → 70 ms, a draft 27.3 → 19.9 ms | retained |
 | E9 | The drafter's bfloat16 product on the matrix cores | 770 → 120 µs a launch, about 7 ms of a draft | retained |
+| E10 | Prefill product in 32-column stages with one barrier each | products of 2,048 tokens 2,493 → 2,292 ms | retained |
+| E11 | Vision: GELU and residual inside the product, grouped weights, head placement by slot | encode 17 to 22% faster | retained |
+| E12 | Drafter attention split over four waves; new draft costs | draft 11.4 ms; code 52.9 → 87.3 tok/s served | retained |
+| E13 | SwiGLU keeping its values; registers of the vision attention | no gain; slower | rejected |
 
 ## E1: INT8 activations in the drafter
 
@@ -154,7 +158,8 @@ That alone was slower at one row, because a block read 128 separate rows. So the
 upload now stores columns 0 to 255 of 128 rows together, then the next 256
 columns of the same rows. The files are read as released; only the order in GPU
 memory changes. Matrices that share an input (Q, K, V and gate; the two
-feed-forward inputs) go out in one launch.
+feed-forward inputs) go out in one launch. The upload takes 1.2 s instead of 0.6
+to 0.8.
 
 Products of the whole model, milliseconds per pass:
 
@@ -203,3 +208,93 @@ match the model's own reply, over 40 positions:
 The matrix cores add less exactly than FP32 code does. For sums of 6,656 products
 of unit normals the error is 9e-4 rms, against 7e-5 for a chain of `fmaf`, without
 bias. Binary16 operands behave alike. Tests of such products need room for it.
+
+## E10: shorter stages for the prefill product
+
+`PackedGemm` is 87% of a prefill and ran at 41 of the 57 TOPS the matrix cores
+reach. A stage was 128 columns: all waves wrote it, waited, multiplied, and
+waited again. Now a stage is 32 columns, and the next one is written while the
+current one is in use, with one wait per stage.
+
+Products of 2,048 tokens through the whole model (`Q`, gate, FFN and output
+matrices), milliseconds:
+
+| Stage | Waits | Time |
+| --- | --- | ---: |
+| 128 columns, before | two | 2,493 |
+| 64 columns | one | 2,325 |
+| 32 columns | one | 2,292 |
+
+The results are the same bits as before. Waves of 64 rows by 32 tokens instead
+of 32 by 64 were 5% slower, and stages of 256 columns 4%, both with two waits
+and against 128 columns in the same test program.
+
+**Arrays of `uint4` can end up on the stack.** Several variants were slower for a
+reason that had nothing to do with their design: the compiler left arrays of
+`uint4`, copied from memory, in scratch memory, so each load was waited for and
+stored again at once. It shows as a nonzero `private_segment_fixed_size` in the
+assembly. `ext_vector_type(4)` arrays stay in registers. Check that number before
+believing a timing.
+
+## E11: the vision encoder
+
+A trace gave 62% of an encode to the matrix product, 15% to `PlaceQkv`, 11% to
+attention and 9% to GELU and the residuals.
+
+- **GELU and residual** already ran at memory speed. They are now the last step
+  of the product, which saves a write and a read of every value.
+- **`PlaceQkv`** only moves and rotates values, but took 1 ms a launch: each store
+  of a value row went to another cache line, and rows are 18 KB apart, so
+  concurrent blocks met in the same memory channels. A block now takes 32 slots
+  of one head, and neighbouring blocks take neighbouring heads: 225 µs.
+- **The product** has stages of 32 columns as in E10, 32 rows by 64 tokens per wave,
+  and weights stored in groups of 128 rows: 4.50 → 4.08 ms for the four shapes of
+  a layer.
+
+Encode, in the order before, after, after, before:
+
+| Tokens | Before | After |
+| ---: | ---: | ---: |
+| 266 | 187.0, 187.4 ms | 147.8, 147.9 ms |
+| 1,290 | 990, 1,001 ms | 775, 777 ms |
+| 2,691 | 2,347, 2,349 ms | 1,911, 1,911 ms |
+| 4,015, one run each | 4,127 ms | 3,418 ms |
+
+Rejected: taking 1, 2, 4 or 8 token tiles through all weights before the next
+ones, to keep their activations in the cache. It changed nothing beyond 1% on
+larger images and was slower on small ones, so the product is not limited by
+memory.
+
+## E12: the rest of a draft, and what a draft costs
+
+The drafter's attention ran 32 waves on 80 SIMD units, each waiting for its own
+loads: 344 µs a launch. Four waves now share each wave's keys and merge their
+sums. Together with E8 and E9 a draft takes 11.4 ms instead of 27.3 to 28.3.
+
+With forwards of 16 rows at 70 ms instead of 140, `draft_policy.cpp` was measured
+again; it now verifies more of each draft. Served, 400 tokens per reply, tok/s:
+
+| Reply | Before | E8 to E12, old costs | E8 to E12 |
+| --- | ---: | ---: | ---: |
+| Code, greedy | 52.9 | 82.3 | 87.3 |
+| Code, sampled | 48.1 | 61.4 | 66.2 |
+| Maths, greedy | 51.9 | 79.8 | 88.8 |
+| Maths, sampled | 41.7 | 54.1 | 56.5 |
+| Prose, greedy | 21.9 | 24.6 | 26.0 |
+| Prose, sampled | 19.4 | 25.7 | 26.5 |
+| Reasoning | 50.6 | 69.9 | 74.3 |
+| JSON schema | 51.9 | 78.2 | 77.2 |
+| Code beside prose | 46.6 and 17.2 | 77.6 and 21.3 | 74.8 and 24.3 |
+| Without drafting | 14.9 | 15.2 | 15.2 |
+
+One run each; every drafted reply equals the plain one. Part of the differences
+is the text: new kernels add in another order, so a reply can differ from the
+one before the change.
+
+## E13: two that did not help
+
+- **SwiGLU** computes its values twice, once for the maximum and once for the
+  codes. Keeping them in registers took 129 instead of 131 µs on average: the
+  second read comes from the cache.
+- **The vision attention** spills 27 registers. Loading one tile of keys at a time
+  avoids it but took 2.65 ms instead of 2.19.

@@ -6,8 +6,8 @@ and the gates are in [MODEL.md](MODEL.md#correctness-reference). December 19,
 
 | Check | Result |
 | --- | --- |
-| Text model against transformers, four texts of 8,192 tokens | Mean KL 0.023 to 0.081 by text and range; perplexity equal within the noise |
-| The same at depth, the last 2,048 of 32,768 tokens | Mean KL 0.027, perplexity 7.38 against 7.43 |
+| Text model against transformers, four texts of 8,192 tokens | Mean KL 0.023 to 0.077 by text and range; perplexity equal within the noise |
+| The same at depth, the last 2,048 of 32,768 tokens | Mean KL 0.025, perplexity 7.42 against 7.43 |
 | CPU text reference against transformers, 512 tokens, both without the trained rounding | Mean KL 5.4e-5, top-1 511/512 |
 | Facts hidden in prompts of 64,016 and 249,445 tokens, served | 22 of 22 found |
 | Rows of one forward against single-token decode, 320 positions, widths 1, 2, 5, 13 and 16, two prompts | Bit-identical, with and without drafting |
@@ -21,17 +21,18 @@ and the gates are in [MODEL.md](MODEL.md#correctness-reference). December 19,
 
 `tools/compare_text.py` evaluates the same tokens with transformers 5.17.0 in
 FP32, on Meta's weights and with the rounding Meta specifies
-([output](artifacts/2026-12-19-text/compare_text.txt)). PPL is the text's
+([output](artifacts/2026-12-19-kernels/compare_text.txt), and
+[with llama.cpp and the controls](artifacts/2026-12-19-text/compare_text.txt)). PPL is the text's
 perplexity. Engine rows are decoding, 16 rows at a time, which gives the bits of
 one at a time; prompt passes are as close.
 
 | Text, positions from 2,048 on | KL | Same top token | PPL, engine | PPL, transformers | PPL, llama.cpp |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English novel | 0.033 | 91.4% | 8.392 | 8.408 | 8.315 |
-| Italian novel | 0.034 | 91.9% | 8.562 | 8.588 | 8.408 |
-| Python code | 0.049 | 95.6% | 1.558 | 1.563 | 1.520 |
-| Technical documentation | 0.029 | 92.4% | 6.270 | 6.299 | 6.185 |
-| English novel, positions 30,720 to 32,767 | 0.027 | 92.3% | 7.375 | 7.426 | |
+| English novel | 0.033 | 91.2% | 8.363 | 8.408 | 8.315 |
+| Italian novel | 0.034 | 92.4% | 8.559 | 8.588 | 8.408 |
+| Python code | 0.051 | 95.1% | 1.564 | 1.563 | 1.520 |
+| Technical documentation | 0.029 | 92.3% | 6.272 | 6.299 | 6.185 |
+| English novel, positions 30,720 to 32,767 | 0.025 | 93.8% | 7.415 | 7.426 | |
 
 - **The KL is the model's own noise.** On the English novel, transformers is
   0.033 from itself after its embeddings change by one part in a million: small

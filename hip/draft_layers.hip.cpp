@@ -160,30 +160,68 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-/// Task (kv head, quarter of the block): 16 queries of four rows.
-__global__ void __launch_bounds__(kThreads)
+constexpr std::uint32_t kAttendWaves = 4;
+
+/// Block (kv head, quarter of the draft): 16 queries of four rows. Each wave
+/// attends a part of the keys, then the waves merge their parts.
+__global__ void __launch_bounds__(kAttendWaves* kLanes)
     BlockAttentionKernel(BlockAttentionArgs a) {
   constexpr std::uint32_t kRows = 16 / kDraftShare;
   constexpr std::uint32_t kParts = kDraftBlock / kRows;
+  __shared__ float tops[kAttendWaves][16];
+  __shared__ float sums[kAttendWaves][16];
+  __shared__ float values[kAttendWaves][kSlices][8][kLanes];
   const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t wave = threadIdx.x / kLanes;
   const std::uint32_t sub = lane % 16;
-  const std::uint32_t task = blockIdx.x * kWaves + threadIdx.x / kLanes;
-  const std::uint32_t kv = task / kParts;
-  if (kv >= a.kv_heads)
-    return;
-  const std::uint32_t row = task % kParts * kRows + sub / kDraftShare;
+  const std::uint32_t kv = blockIdx.x / kParts;
+  const std::uint32_t row = blockIdx.x % kParts * kRows + sub / kDraftShare;
   const std::size_t at =
       ((std::size_t{row} * a.kv_heads + kv) * kDraftShare + sub % kDraftShare) *
       kHeadDim;
   const std::uint32_t from =
       a.position + 1 > a.window ? a.position + 1 - a.window : 0;
-  const State st =
-      Attend(a.cache, a.kv_heads, a.q + at, kv, from, a.position + kDraftBlock);
+  const std::uint32_t to = a.position + kDraftBlock;
+  const std::uint32_t first = from / kKeyTile;
+  const std::uint32_t tiles = (to + kKeyTile - 1) / kKeyTile - first;
+  const auto bound = [&](std::uint32_t part) {
+    return (first + tiles * part / kAttendWaves) * kKeyTile;
+  };
+  State st = Attend(a.cache, a.kv_heads, a.q + at, kv, max(from, bound(wave)),
+                    min(to, bound(wave + 1)));
+  if (lane < 16) {
+    tops[wave][sub] = st.top;
+    sums[wave][sub] = st.sum;
+  }
+  __syncthreads();
+  float top = tops[0][sub];
+#pragma unroll
+  for (std::uint32_t w = 1; w < kAttendWaves; ++w)
+    top = fmaxf(top, tops[w][sub]);
+  float sum = 0.0F;
+#pragma unroll
+  for (std::uint32_t w = 0; w < kAttendWaves; ++w)
+    sum += sums[w][sub] * __builtin_amdgcn_exp2f(tops[w][sub] - top);
+  const float scale = __builtin_amdgcn_exp2f(st.top - top) / sum;
 #pragma unroll
   for (std::uint32_t d = 0; d < kSlices; ++d) {
 #pragma unroll
     for (std::uint32_t l = 0; l < 8; ++l)
-      a.out[at + d * 16 + 2 * l + lane / 16] = st.values[d][l] / st.sum;
+      values[wave][d][l][lane] = st.values[d][l] * scale;
+  }
+  __syncthreads();
+  constexpr std::uint32_t kShareOfSlices = kSlices / kAttendWaves;
+#pragma unroll
+  for (std::uint32_t i = 0; i < kShareOfSlices; ++i) {
+    const std::uint32_t d = wave * kShareOfSlices + i;
+#pragma unroll
+    for (std::uint32_t l = 0; l < 8; ++l) {
+      float value = values[0][d][l][lane];
+#pragma unroll
+      for (std::uint32_t w = 1; w < kAttendWaves; ++w)
+        value += values[w][d][l][lane];
+      a.out[at + d * 16 + 2 * l + lane / 16] = value;
+    }
   }
 }
 
@@ -307,9 +345,8 @@ void Convolve(const DeviceConv& conv, std::uint32_t side, const float* dynamic,
 }
 
 void BlockAttention(const BlockAttentionArgs& args, hipStream_t stream) {
-  const std::uint32_t tasks = args.kv_heads * kDraftBlock * kDraftShare / 16;
-  BlockAttentionKernel<<<(tasks + kWaves - 1) / kWaves, kThreads, 0, stream>>>(
-      args);
+  BlockAttentionKernel<<<args.kv_heads * kDraftBlock * kDraftShare / 16,
+                         kAttendWaves * kLanes, 0, stream>>>(args);
   CheckLaunch("BlockAttention");
 }
 

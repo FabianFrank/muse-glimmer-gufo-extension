@@ -68,6 +68,10 @@ nothing but evaluating them again.
 | Images | `vision/` |
 | CPU references, in validation builds only | `reference`, `vision/reference` |
 
+The files are read as released. In device memory, columns 0 to 255 of 128 weight
+rows are stored together, then the next 256 columns of the same rows, so that a
+block of a product reads one stream (`GroupRows`, E8).
+
 Two executors share the weights, one for prefill passes of 2,048 rows and one
 for up to 16 rows, so other requests keep decoding between the layers of a long
 prefill.

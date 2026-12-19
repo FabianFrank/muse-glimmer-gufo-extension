@@ -1,0 +1,28 @@
+== depth before
+upload 0.8 s
+weights 14.37 GB, cache 0.74 GB
+depth     0: prefill 728.6 tok/s;  1: 66.6 ms (15.02 tok/s)  2: 67.6 ms  4: 67.6 ms  8: 73.7 ms  16: 128.5 ms
+depth 16384: prefill 618.1 tok/s;  1: 68.6 ms (14.57 tok/s)  2: 69.9 ms  4: 70.0 ms  8: 78.9 ms  16: 140.4 ms
+depth 32768: prefill 568.6 tok/s;  1: 69.9 ms (14.30 tok/s)  2: 71.4 ms  4: 71.9 ms  8: 81.5 ms  16: 145.5 ms
+== depth after
+upload 1.2 s
+weights 14.37 GB, cache 0.74 GB
+depth     0: prefill 746.2 tok/s;  1: 65.1 ms (15.36 tok/s)  2: 65.3 ms  4: 65.7 ms  8: 66.2 ms  16: 67.6 ms
+depth 16384: prefill 653.2 tok/s;  1: 67.2 ms (14.89 tok/s)  2: 67.5 ms  4: 68.1 ms  8: 69.4 ms  16: 72.6 ms
+depth 32768: prefill 599.7 tok/s;  1: 68.5 ms (14.59 tok/s)  2: 69.0 ms  4: 69.9 ms  8: 71.9 ms  16: 77.2 ms
+== depth after
+upload 1.2 s
+weights 14.37 GB, cache 0.74 GB
+depth     0: prefill 748.4 tok/s;  1: 65.1 ms (15.36 tok/s)  2: 65.3 ms  4: 65.7 ms  8: 66.2 ms  16: 67.5 ms
+depth 16384: prefill 652.7 tok/s;  1: 67.1 ms (14.89 tok/s)  2: 67.5 ms  4: 68.1 ms  8: 69.4 ms  16: 72.6 ms
+depth 32768: prefill 599.6 tok/s;  1: 68.6 ms (14.59 tok/s)  2: 69.0 ms  4: 69.9 ms  8: 71.9 ms  16: 77.2 ms
+== depth before
+upload 0.6 s
+weights 14.37 GB, cache 0.74 GB
+depth     0: prefill 707.0 tok/s;  1: 66.6 ms (15.02 tok/s)  2: 67.6 ms  4: 67.6 ms  8: 75.3 ms  16: 135.0 ms
+depth 16384: prefill 616.4 tok/s;  1: 68.6 ms (14.58 tok/s)  2: 69.9 ms  4: 70.0 ms  8: 79.1 ms  16: 140.6 ms
+depth 32768: prefill 569.1 tok/s;  1: 70.0 ms (14.29 tok/s)  2: 71.4 ms  4: 71.8 ms  8: 81.4 ms  16: 145.4 ms
+== large image before
+encoded in 4127.2 ms, 3.96 GiB held
+== large image after
+encoded in 3418.2 ms, 3.96 GiB held

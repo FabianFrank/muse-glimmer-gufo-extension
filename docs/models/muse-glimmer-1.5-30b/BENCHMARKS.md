@@ -8,15 +8,16 @@ one run each unless noted.
 
 `tools/check_serving.py drafting`: 400 tokens per reply through `gufo serve llm`,
 one prompt each, tok/s. Replies are identical with and without the drafter.
-Latest run: [check_serving.txt](artifacts/2026-12-19-serving/check_serving.txt).
+[Output](artifacts/2026-12-19-kernels/serving.txt), also of the kernels before E8
+to E12.
 
 | Reply | Plain | DFlash2, greedy | DFlash2, temperature 0.8 |
 | --- | ---: | ---: | ---: |
-| Code | 14.9 | 53.1 | 48.2 |
-| Maths | 14.9 | 52.0 | 41.8 |
-| Prose | 14.9 | 21.9 | 19.5 |
+| Code | 15.2 | 87.3 | 66.2 |
+| Maths | 15.2 | 88.8 | 56.5 |
+| Prose | 15.2 | 26.0 | 26.5 |
 
-Code beside prose: 46.7 and 17.2 tok/s, against 14.4 each without drafting.
+Code beside prose: 74.8 and 24.3 tok/s, against 14.9 each without drafting.
 
 ## Text model
 
@@ -24,12 +25,12 @@ Code beside prose: 46.7 and 17.2 tok/s, against 14.4 each without drafting.
 
 | Depth | Prefill, 2,048 tokens | Decode | 8 tokens at once |
 | ---: | ---: | ---: | ---: |
-| 0 | 730 tok/s | 14.97 tok/s | 73.8 ms |
-| 16,384 | 641 tok/s | 14.42 tok/s | 77.4 ms |
-| 32,768 | 596 tok/s | 14.13 tok/s | 79.9 ms |
+| 0 | 748 tok/s | 15.36 tok/s | 66.2 ms |
+| 16,384 | 653 tok/s | 14.89 tok/s | 69.4 ms |
+| 32,768 | 600 tok/s | 14.59 tok/s | 71.9 ms |
 
-Through `gufo bench`, which adds sampling and the server, 2,048 tokens prefill
-at 729 tok/s and decode runs at 14.4 tok/s. `gufo bench` ignores `-d` for
+Before E8, `gufo bench`, which adds sampling and the server, read 2,048 tokens
+at 729 tok/s and decoded at 14.4 tok/s. `gufo bench` ignores `-d` for
 extensions, so depths need the probe. While a long prompt is read, other
 requests get a token about every 290 ms. A repeated 14,578-token prompt starts
 from the cache in milliseconds instead of 21 seconds.
@@ -39,15 +40,14 @@ bench`):
 
 | Depth | 1 row | 4 rows | 8 rows | 12 rows | 16 rows | Draft |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2,048 | 69.1 | 70.3 | 77.0 | 105.4 | 140.2 | 26.8 |
-| 34,816 | 71.8 | 73.6 | 84.5 | 115.4 | 154.1 | 27.9 |
+| 2,048 | 66.9 | 67.6 | 68.4 | 69.4 | 70.4 | 11.4 |
+| 34,816 | 69.5 | 71.0 | 73.1 | 75.9 | 78.8 | 11.5 |
 
-Computing the drafter's context adds about 1 ms to a forward and lowers prefill
-from 730 to 720 tok/s.
+Computing the drafter's context adds about 1 ms to a forward.
 
 ## Long prompts, served
 
-`tools/check_serving.py long`, with drafting. A question after the first reuses
+`tools/check_serving.py long`, with drafting, measured before E8. A question after the first reuses
 the text from the prompt cache:
 
 | Prompt | Read | First answer after | Later answers after |
@@ -79,12 +79,13 @@ also uploads the weights, 0.7 s.
 
 | Image | Resized | Tokens | Prepare | Encode |
 | --- | --- | ---: | ---: | ---: |
-| 512 × 384 | 532 × 392 | 266 | 4 ms | 187 ms |
-| 1210 × 845 | 1204 × 840 | 1,290 | 19 ms | 988 ms |
-| 1920 × 1080 | 1932 × 1092 | 2,691 | 44 ms | 2,325 ms |
-| 4000 × 3000 | 2044 × 1540 | 4,015 | 220 ms | 3,959 ms |
+| 512 × 384 | 532 × 392 | 266 | 4 ms | 148 ms |
+| 1210 × 845 | 1204 × 840 | 1,290 | 19 ms | 777 ms |
+| 1920 × 1080 | 1932 × 1092 | 2,691 | 44 ms | 1,911 ms |
+| 4000 × 3000 | 2044 × 1540 | 4,015 | 220 ms | 3,418 ms |
 
 ## Startup
 
-With the files already in memory: 1.5 s; 8.2 s with `--cache-disk`, which hashes
+Before E8, with the files already in memory: 1.5 s; 8.2 s with `--cache-disk`, which hashes
 the weights, and 9.0 s with the drafter as well.
+Grouping the weights by rows has since added about 0.4 s.
