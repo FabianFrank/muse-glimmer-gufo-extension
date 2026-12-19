@@ -15,6 +15,11 @@
 
 namespace gufo::models::muse_glimmer::rocm {
 
+/// Rows a checkpoint's chunk of sliding keys and values holds. The ring keeps
+/// one more than the window needs, so a checkpoint inside a forward's rows can
+/// still be read after it.
+inline constexpr std::uint32_t kCheckpointRows = 64;
+
 /// One session's keys and values. Global layers keep every position; sliding
 /// layers keep a ring that holds the window behind any forward, so moving
 /// back by up to the executor's max_rows needs no copy.
@@ -45,12 +50,33 @@ public:
   /// Null with `*error` set when device memory runs out.
   [[nodiscard]] std::unique_ptr<KvCache> CreateCache(std::uint32_t max_context,
                                                      std::string* error) const;
+  [[nodiscard]] std::size_t CacheBytes(std::uint32_t max_context) const;
+  /// Positions a sliding layer's ring holds.
+  [[nodiscard]] std::uint32_t RingRows(std::uint32_t max_context) const;
 
   /// Evaluates `tokens` at positions first_position onwards and computes the
   /// logits of the last `logit_rows`. `cache` must hold every position before
   /// them. Up to kMaxGemvRows tokens, a row does not depend on the batch.
   void Forward(KvCache& cache, std::span<const std::int32_t> tokens,
                std::uint32_t first_position, std::uint32_t logit_rows);
+
+  /// `rows` consecutive positions of one cache.
+  struct Run {
+    KvCache* cache;
+    std::uint32_t rows;
+    std::uint32_t first_position;
+  };
+  /// Called after each layer but the last, which may still be running. False
+  /// abandons the forward.
+  using Between = std::function<bool(std::uint32_t layer)>;
+  /// Evaluates runs of different caches together; `tokens` concatenates
+  /// theirs. False when `between` abandoned it: the runs' positions are then
+  /// partly written.
+  bool Forward(std::span<const Run> runs, std::span<const std::int32_t> tokens,
+               std::uint32_t logit_rows, const Between& between = {});
+  /// Computes the logits of one row of the last Forward instead.
+  void SelectLogits(std::uint32_t row);
+  void Synchronize() const;
 
   /// Receives the residual rows [rows][hidden] after each layer of every
   /// Forward: device memory, valid until the layer after it runs on `stream`.
@@ -66,13 +92,14 @@ public:
 private:
   void Project(const DeviceMatrix& w, const DeviceActivations& x, float* y,
                std::uint32_t rows);
-  void Layer(KvCache& cache, std::uint32_t index, std::uint32_t rows,
-             std::uint32_t first_position);
+  void Layer(std::span<const Run> runs, std::uint32_t index,
+             std::uint32_t rows);
+  void Logits(std::uint32_t first_row, std::uint32_t rows);
 
   const DeviceModel& model_;
   Tap tap_;
   std::uint32_t max_rows_, max_logit_rows_, max_context_, segment_;
-  std::uint32_t last_logit_rows_{0};
+  std::uint32_t last_rows_{0}, last_logit_rows_{0};
   hipStream_t stream_{nullptr};
   void* scratch_{nullptr};
   std::int32_t* tokens_{nullptr};  ///< Host memory the device reads.

@@ -40,6 +40,9 @@ public:
   [[nodiscard]] std::string Push(std::string_view bytes, Control control);
   /// The text still held back if generation ended here.
   [[nodiscard]] std::string Held() const;
+  [[nodiscard]] bool InThought() const noexcept {
+    return phase_ == Phase::kThought;
+  }
 
 private:
   enum class Phase : std::uint8_t {

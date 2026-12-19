@@ -31,8 +31,8 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
       max_rows_(max_rows),
       max_logit_rows_(std::min(max_logit_rows, max_rows)),
       max_context_(max_context),
-      // At most 256 partials of a row and KV head.
-      segment_(std::max(256U, RoundUp(max_context / 256, kKeyTile))) {
+      // At most 1024 partials of a row and KV head.
+      segment_(std::max(256U, RoundUp(max_context / 1024, kKeyTile))) {
   const Config& c = model.config;
   if (max_rows == 0 || max_logit_rows == 0 || max_context == 0)
     throw std::invalid_argument("muse_glimmer: empty executor");
@@ -89,6 +89,22 @@ Executor::~Executor() {
   (void)hipHostFree(argmax_);
 }
 
+std::uint32_t Executor::RingRows(std::uint32_t max_context) const {
+  return std::min(RoundUp(max_context, kKeyTile),
+                  RoundUp(model_.config.sliding_window + max_rows_ +
+                              std::max(max_rows_, kCheckpointRows),
+                          kKeyTile));
+}
+
+std::size_t Executor::CacheBytes(std::uint32_t max_context) const {
+  const Config& c = model_.config;
+  std::size_t rows = 0;
+  for (std::uint32_t i = 0; i < c.num_layers; ++i)
+    rows +=
+        c.IsSliding(i) ? RingRows(max_context) : RoundUp(max_context, kKeyTile);
+  return rows * 2 * c.KvDim() * sizeof(std::uint16_t);
+}
+
 std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
                                                std::string* error) const {
   const Config& c = model_.config;
@@ -97,13 +113,9 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   auto cache = std::make_unique<KvCache>();
   cache->max_context = max_context;
   const std::uint32_t all = RoundUp(max_context, kKeyTile) / kKeyTile;
-  const std::uint32_t ring = std::min(
-      all, RoundUp(c.sliding_window + 2 * max_rows_, kKeyTile) / kKeyTile);
+  const std::uint32_t ring = RingRows(max_context) / kKeyTile;
   const std::size_t tile = std::size_t{c.KvDim()} * kKeyTile;
-  std::size_t values = 0;
-  for (std::uint32_t i = 0; i < c.num_layers; ++i)
-    values += 2 * tile * (c.IsSliding(i) ? ring : all);
-  cache->bytes = values * sizeof(std::uint16_t);
+  cache->bytes = CacheBytes(max_context);
   if (hipMalloc(&cache->allocation, cache->bytes) != hipSuccess) {
     cache->allocation = nullptr;
     if (error != nullptr)
@@ -132,8 +144,8 @@ void Executor::Project(const DeviceMatrix& w, const DeviceActivations& x,
     throw std::logic_error("muse_glimmer: unsupported projection");
 }
 
-void Executor::Layer(KvCache& cache, std::uint32_t index, std::uint32_t rows,
-                     std::uint32_t first_position) {
+void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
+                     std::uint32_t rows) {
   const Config& c = model_.config;
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
@@ -142,30 +154,36 @@ void Executor::Layer(KvCache& cache, std::uint32_t index, std::uint32_t rows,
   Project(w.k, act_, k_, rows);
   Project(w.v, act_, v_, rows);
   Project(w.attn_gate, act_, attn_gate_, rows);
-  PrepareAttention({.q = q_,
-                    .k = k_,
-                    .v = v_,
-                    .q_out = q_half_,
-                    .cache = cache.layers[index],
-                    .rows = rows,
-                    .kv_heads = c.num_kv_heads,
-                    .first_position = first_position,
-                    .eps = c.rms_eps,
-                    .qk_scale = c.qk_scale,
-                    .turns = w.turns,
-                    .int4_kv = !sliding},
-                   stream_);
-  Attention({.q = q_half_,
-             .gate = attn_gate_,
-             .cache = cache.layers[index],
-             .out = attn_,
-             .partials = partials_,
-             .rows = rows,
-             .kv_heads = c.num_kv_heads,
-             .first_position = first_position,
-             .window = sliding ? c.sliding_window : 0,
-             .segment = segment_},
-            stream_);
+  std::size_t row = 0;
+  for (const Run& run : runs) {
+    const KvView& view = run.cache->layers[index];
+    std::uint16_t* const q = q_half_ + row * c.QDim();
+    PrepareAttention({.q = q_ + row * c.QDim(),
+                      .k = k_ + row * c.KvDim(),
+                      .v = v_ + row * c.KvDim(),
+                      .q_out = q,
+                      .cache = view,
+                      .rows = run.rows,
+                      .kv_heads = c.num_kv_heads,
+                      .first_position = run.first_position,
+                      .eps = c.rms_eps,
+                      .qk_scale = c.qk_scale,
+                      .turns = w.turns,
+                      .int4_kv = !sliding},
+                     stream_);
+    Attention({.q = q,
+               .gate = attn_gate_ + row * c.QDim(),
+               .cache = view,
+               .out = attn_ + row * c.QDim(),
+               .partials = partials_,
+               .rows = run.rows,
+               .kv_heads = c.num_kv_heads,
+               .first_position = run.first_position,
+               .window = sliding ? c.sliding_window : 0,
+               .segment = segment_},
+              stream_);
+    row += run.rows;
+  }
   QuantizeActivationRows(attn_, act_, rows, c.QDim(), stream_);
   Project(w.o, act_, hidden_, rows);
   AddNormArgs norm{.x = x_,
@@ -190,12 +208,29 @@ void Executor::Layer(KvCache& cache, std::uint32_t index, std::uint32_t rows,
 
 void Executor::Forward(KvCache& cache, std::span<const std::int32_t> tokens,
                        std::uint32_t first_position, std::uint32_t logit_rows) {
+  const Run run{.cache = &cache,
+                .rows = static_cast<std::uint32_t>(tokens.size()),
+                .first_position = first_position};
+  (void)Forward(std::span(&run, 1), tokens, logit_rows);
+}
+
+bool Executor::Forward(std::span<const Run> runs,
+                       std::span<const std::int32_t> tokens,
+                       std::uint32_t logit_rows, const Between& between) {
   const Config& c = model_.config;
   const auto rows = static_cast<std::uint32_t>(tokens.size());
   if (tokens.empty() || tokens.size() > max_rows_ || logit_rows > rows ||
-      logit_rows > max_logit_rows_ || first_position > cache.max_context ||
-      rows > cache.max_context - first_position)
+      logit_rows > max_logit_rows_)
     throw std::invalid_argument("muse_glimmer: forward out of range");
+  std::size_t total = 0;
+  for (const Run& run : runs) {
+    if (run.rows == 0 || run.first_position > run.cache->max_context ||
+        run.rows > run.cache->max_context - run.first_position)
+      throw std::invalid_argument("muse_glimmer: run out of range");
+    total += run.rows;
+  }
+  if (total != rows)
+    throw std::invalid_argument("muse_glimmer: runs and tokens differ");
   for (const std::int32_t token : tokens) {
     if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size)
       throw std::invalid_argument("muse_glimmer: token out of range");
@@ -215,21 +250,43 @@ void Executor::Forward(KvCache& cache, std::span<const std::int32_t> tokens,
                    .cols = c.hidden_size},
                   stream_);
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
-    Layer(cache, i, rows, first_position);
+    Layer(runs, i, rows);
     if (tap_)
       tap_(i, x_, rows, stream_);
+    if (between && i + 1 < c.num_layers && !between(i)) {
+      last_rows_ = last_logit_rows_ = 0;
+      return false;
+    }
   }
-  last_logit_rows_ = logit_rows;
-  if (logit_rows == 0)
+  last_rows_ = rows;
+  Logits(rows - logit_rows, logit_rows);
+  return true;
+}
+
+void Executor::SelectLogits(std::uint32_t row) {
+  if (row >= last_rows_)
+    throw std::invalid_argument("muse_glimmer: no such row");
+  Logits(row, 1);
+}
+
+void Executor::Logits(std::uint32_t first_row, std::uint32_t rows) {
+  const Config& c = model_.config;
+  last_logit_rows_ = rows;
+  if (rows == 0)
     return;
-  const std::size_t skip = rows - logit_rows;
+  const std::size_t skip = first_row;
+  // act_ holds the normalized output rows.
   Project(model_.lm_head,
           {.codes = act_.codes + skip * (c.hidden_size / 4),
            .sums = act_.sums + skip * (c.hidden_size / kGroupSize),
            .scale = act_.scale + skip},
-          logits_, logit_rows);
-  CapLogits(logits_, std::size_t{logit_rows} * c.vocab_size,
-            c.output_multiplier, c.final_logit_softcap, stream_);
+          logits_, rows);
+  CapLogits(logits_, std::size_t{rows} * c.vocab_size, c.output_multiplier,
+            c.final_logit_softcap, stream_);
+}
+
+void Executor::Synchronize() const {
+  Check(hipStreamSynchronize(stream_), "forward");
 }
 
 void Executor::ReadLogits(std::vector<float>* out) {

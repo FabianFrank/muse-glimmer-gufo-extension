@@ -1,0 +1,615 @@
+#include "runner.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <exception>
+#include <filesystem>
+#include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/host.hpp>
+#include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/sha256.hpp>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+#include "cache_adapter.hpp"
+#include "chat_template.hpp"
+#include "engine.hpp"
+#include "output_stream.hpp"
+#include "tokenizer.hpp"
+
+namespace gufo::models::muse_glimmer {
+namespace {
+
+using Token = ext::TextRunnerToken;
+
+constexpr std::string_view kStateAbi = "muse-glimmer-session-v1";
+/// Context when none is asked for. The model takes 1,048,576 tokens, whose
+/// keys and values take 14 GB per session.
+constexpr std::uint32_t kDefaultContext = 262144;
+constexpr std::size_t kMaxInPassCheckpoints = 4;
+/// Layer groups of a pass beside decoders, of two layers each.
+constexpr std::size_t kLayerGroups = 26;
+
+/// What a chat request's reply starts from. Completions have none, and their
+/// text is literal.
+struct ReplyContext final : ext::TextPromptContext {
+  bool in_answer{false};
+  bool tools{false};
+  [[nodiscard]] bool TokenizationIndependent() const override { return true; }
+};
+
+/// Ends a thought that spent its budget. The host's own budget counts from
+/// one opening token, but a thought opens with a header of three that begins
+/// like any other message's.
+struct ThoughtBudget {
+  std::shared_ptr<const sampling::ReasoningBudget> limit;
+  std::size_t spent{0};
+  std::size_t closed{0};      ///< Thoughts ended so far.
+  bool mid_character{false};  ///< The last token ends inside a character.
+  std::vector<TokenId> forced;
+  std::size_t forced_at{0};
+};
+
+class State final : public ext::TextRunnerState {
+public:
+  State(CacheSlot& slot, cache::Adapter& adapter)
+      : slot_(slot), adapter_(adapter) {}
+  void Invalidate() noexcept override { (void)adapter_.Invalidate(slot_); }
+  void SetCancellationCheck(const CancellationCheck& check) override {
+    cancelled = check;
+  }
+  [[nodiscard]] ext::TextRunnerMeasuredResources MeasuredResources()
+      const noexcept override {
+    return {.per_request_state_bytes =
+                slot_.IsValid() ? slot_.session().cache->bytes : std::size_t{0},
+            .temporary_scratch_bytes = 0};
+  }
+  [[nodiscard]] Session& session() const { return slot_.session(); }
+
+  CancellationCheck cancelled;
+  std::shared_ptr<const ReplyContext> reply;
+  OutputStream stream;
+  ThoughtBudget budget;
+
+private:
+  CacheSlot& slot_;
+  cache::Adapter& adapter_;
+};
+
+State& Get(ext::TextRunnerState& state) {
+  return dynamic_cast<State&>(state);
+}
+const State& Get(const ext::TextRunnerState& state) {
+  return dynamic_cast<const State&>(state);
+}
+
+std::vector<std::int32_t> EngineTokens(std::span<const Token> tokens) {
+  return {tokens.begin(), tokens.end()};
+}
+
+std::string Today() {
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+  (void)localtime_r(&now, &local);
+  char text[16];
+  return {text, std::strftime(text, sizeof(text), "%Y-%m-%d", &local)};
+}
+
+class Runner final : public ext::HipTextModelRunner {
+public:
+  Runner(std::shared_ptr<Engine> engine, std::unique_ptr<Tokenizer> tokenizer,
+         cache::Identity identity, bool durable)
+      : engine_(std::move(engine)),
+        tokenizer_(std::move(tokenizer)),
+        identity_(std::move(identity)),
+        durable_(durable),
+        start_(Special("<|start|>")),
+        message_(Special("<|message|>")),
+        eom_(Special("<|eom|>")),
+        eot_(Special("<|eot|>")),
+        end_of_text_(Special("<|end_of_text|>")),
+        close_thought_(tokenizer_->Encode("<|eom|><|start|>assistant")),
+        close_into_answer_(tokenizer_->Encode(
+            "<|eom|><|start|>assistant to=user<|message|>")) {}
+
+  [[nodiscard]] ext::TextRunnerDescriptor Descriptor() const override {
+    ext::TextRunnerDescriptor out;
+    out.model_id = "Muse-Glimmer-1.5-30B-INT4";
+    out.state_abi = kStateAbi;
+    out.max_context = engine_->options().max_context;
+    out.capabilities.incremental_prefill = true;
+    out.capabilities.final_token_advance_required = false;
+    out.capabilities.incremental_text_is_exact = true;
+    out.capabilities.prefix_reuse = true;
+    out.capabilities.in_pass_checkpoint = true;
+    out.capabilities.max_in_pass_checkpoints = kMaxInPassCheckpoints;
+    out.capabilities.prefill_rollback = true;
+    sampling::TextSamplingValues values;  // generation_config.json
+    values.temperature = 1.0F;
+    values.top_p = 0.95F;
+    values.top_k = 64;
+    out.sampling_defaults =
+        sampling::TextSamplingDefaults{values, values, values};
+    out.scheduling = {.pass_tokens = engine_->options().pass_rows,
+                      .max_layer_groups = kLayerGroups,
+                      .max_yield_decode_width = Engine::kMaxBatch};
+    return out;
+  }
+
+  [[nodiscard]] ext::TextRunnerResourceClaim ResourceClaim() const override {
+    ext::TextRunnerResourceClaim out;
+    out.resident_weights_bytes = engine_->WeightBytes();
+    out.per_request_state_bytes = engine_->SessionBytes();
+    out.temporary_scratch_bytes = 0;  // allocated with the engine
+    out.retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes();
+    out.retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes();
+    std::size_t free = 0;
+    std::size_t total = 0;
+    if (hipMemGetInfo(&free, &total) == hipSuccess)
+      out.state_capacity_bytes = free;
+    out.requires_device_runtime_lock = true;
+    return out;
+  }
+
+  [[nodiscard]] std::vector<ext::TextExecutionPlan> SupportedPlans()
+      const override {
+    std::vector<ext::TextExecutionPlan> out{{}};
+    for (std::size_t width = 2; width <= Engine::kMaxBatch; ++width)
+      out.push_back({.kind = ext::TextExecutionPlanKind::kBatched,
+                     .physical_width = width});
+    return out;
+  }
+
+  // Text.
+
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        VocabularySize(), [this](std::uint32_t token) {
+          return sampling::ConstraintVocabulary::Piece{
+              std::string(tokenizer_->Bytes(token)), IsStop(token)};
+        });
+  }
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
+      const override {
+    return sampling::JsonConstraint::ToolFormat::kQwen;  // OutputStream's
+  }
+  [[nodiscard]] std::optional<sampling::JsonConstraint::ToolSyntax>
+  ToolGrammarSyntax(const ext::ChatRequest& request) const override {
+    return CallGrammar(request);
+  }
+  [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
+    return {.open = std::string(kThoughtOpen),
+            .close = std::string(kThoughtClose),
+            .repeats = true};
+  }
+  [[nodiscard]] std::optional<ReasoningMarkup> ReasoningGrammarMarkers(
+      const ext::ChatRequest& request) const override {
+    return ThoughtGrammar(request);
+  }
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {"<|message|>", "<|eom|><|start|>assistant", {"<|eom|>"}};
+  }
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return engine_->config().vocab_size;
+  }
+
+  [[nodiscard]] std::vector<Token> Tokenize(
+      std::string_view text) const override {
+    return tokenizer_->Encode(text);
+  }
+  [[nodiscard]] std::string Decode(
+      std::span<const Token> tokens) const override {
+    return tokenizer_->Decode(tokens);
+  }
+  [[nodiscard]] std::optional<std::string> RenderPrompt(
+      const ext::ChatRequest& request) const override {
+    return Render(request).text;
+  }
+  [[nodiscard]] std::optional<std::vector<Token>> RenderAndTokenize(
+      const ext::ChatRequest& request) const override {
+    return tokenizer_->Encode(Render(request).text);
+  }
+  [[nodiscard]] std::optional<ext::TextPreparedPrompt> PreparePrompt(
+      const ext::ChatRequest& request) const override {
+    const auto rendered = Render(request);
+    const std::string_view text = rendered.text;
+    ext::TextPreparedPrompt out;
+    // The system message ends in a special token, so the halves tokenize
+    // apart.
+    out.tokens = tokenizer_->Encode(text.substr(0, rendered.system_end));
+    out.shared_prefix_tokens = out.tokens.size();
+    const auto rest = tokenizer_->Encode(text.substr(rendered.system_end));
+    out.tokens.insert(out.tokens.end(), rest.begin(), rest.end());
+    auto reply = std::make_shared<ReplyContext>();
+    reply->tools = !Tools(request).empty();
+    reply->in_answer =
+        ResolveChatOptions(request.reasoning, reply->tools).answer_directly;
+    out.context = std::move(reply);
+    return out;
+  }
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ext::ChatRequest& request) const override {
+    return ResolveChatOptions(request.reasoning, !Tools(request).empty())
+                   .answer_directly
+               ? ext::InitialOutputState::kText
+               : ext::InitialOutputState::kAuto;
+  }
+  void SetPromptContext(
+      ext::TextRunnerState& state,
+      std::shared_ptr<const ext::TextPromptContext> context) const override {
+    auto& s = Get(state);
+    s.reply = std::dynamic_pointer_cast<const ReplyContext>(context);
+    if (context && !s.reply)
+      throw std::invalid_argument("not a Muse Glimmer prompt context");
+    s.stream = s.reply ? OutputStream(s.reply->in_answer, s.reply->tools)
+                       : OutputStream();
+    s.budget = {};
+  }
+
+  // State.
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t) const override {
+    return CacheResources(ledger, Hooks());
+  }
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(
+      cache::ResourceLedger& ledger, std::size_t,
+      std::size_t sessions) const override {
+    auto hooks = Hooks();
+    const auto plan = hip::PlanComponentTransfers(sessions);
+    hooks.transfer_streams = plan.native_streams;
+    hooks.transfer_leases = plan.leases;
+    return CacheResources(ledger, std::move(hooks));
+  }
+  [[nodiscard]] std::unique_ptr<ext::TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    return std::make_unique<State>(dynamic_cast<CacheSlot&>(slot), adapter);
+  }
+  void ReconcileComponentState(ext::TextRunnerState& state,
+                               std::size_t position) const override {
+    if (Get(state).session().position != position)
+      throw std::logic_error("muse_glimmer: restored position differs");
+  }
+  [[nodiscard]] bool HasDecodeFrontier(
+      const ext::TextRunnerState& state) const override {
+    return !Get(state).session().logits.empty();
+  }
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const ext::TextRunnerState& state) const override {
+    return Get(state).session().position;
+  }
+
+  // Execution.
+
+  [[nodiscard]] ext::TextPrefillStep Prefill(
+      ext::TextRunnerState& state, std::span<const Token> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    return PrefillThrough(state, prompt, offset, max_input_tokens, {}, {});
+  }
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const ext::TextRunnerState& state, std::span<const Token> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override {
+    if (offset != Get(state).session().position || offset >= prompt.size() ||
+        boundary <= offset ||
+        boundary >= offset + PassRows(prompt, offset, max_input_tokens))
+      return std::nullopt;
+    return std::size_t{VocabularySize()} * sizeof(float);
+  }
+  [[nodiscard]] ext::TextPrefillStep PrefillThrough(
+      ext::TextRunnerState& state, std::span<const Token> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries,
+      const InPassConsumer& consume) const override {
+    auto& s = Get(state);
+    if (offset != s.session().position || offset >= prompt.size())
+      throw std::logic_error("muse_glimmer: prefill offset differs");
+    const std::size_t rows = PassRows(prompt, offset, max_input_tokens);
+    double checkpoint_ms = 0.0;
+    Engine::PrefillControl control;
+    if (s.prefill_yield_groups() > 1) {
+      control.groups = s.prefill_yield_groups();
+      control.yield = [&s] { s.YieldPrefill(); };
+    }
+    control.cancelled = s.cancelled;
+    if (!boundaries.empty()) {
+      control.boundaries = boundaries;
+      control.reached = [&](std::size_t index) {
+        const auto start = std::chrono::steady_clock::now();
+        consume(index);
+        checkpoint_ms += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+      };
+    }
+    if (!engine_->Prefill(s.session(),
+                          EngineTokens(prompt.subspan(offset, rows)), control))
+      return {.interrupted = true};
+    return {.consumed_tokens = rows,
+            .decode_ready = offset + rows == prompt.size(),
+            .checkpoint_ms = checkpoint_ms};
+  }
+
+  [[nodiscard]] std::optional<ext::TextDecodeSelection> PreviewFirstToken(
+      ext::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override {
+    return SelectNext(state, sampler);
+  }
+  [[nodiscard]] ext::TextDecodeSelection SelectNext(
+      ext::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override {
+    auto& s = Get(state);
+    const Session& session = s.session();
+    ext::TextDecodeSelection out;
+    if (session.position >= engine_->options().max_context) {
+      out.stop = true;
+      return out;
+    }
+    if (session.logits.empty())
+      throw std::logic_error("muse_glimmer: no logits to sample");
+    const auto forced = ForcedToken(s, sampler);
+    const TokenId token =
+        forced ? *forced : static_cast<TokenId>(sampler.Sample(session.logits));
+    out.logprobs = sampling::CollectLogprobs(session.logits, token,
+                                             sampler.config().logprobs);
+    if (state.stop_at_eos() && IsStop(token)) {
+      out.stop = true;
+      return out;
+    }
+    out.token = token;
+    OutputStream preview = s.stream;
+    out.piece = Push(s, preview, token);
+    return out;
+  }
+  void Advance(ext::TextRunnerState& state, Token token) const override {
+    auto& s = Get(state);
+    Session* const session = &s.session();
+    const auto id = static_cast<std::int32_t>(token);
+    engine_->Decode(std::span(&session, 1), std::span(&id, 1));
+    Commit(s, token);
+  }
+  void AdvanceBatch(
+      std::span<const ext::TextRunnerAdvance> advances) const override {
+    for (; advances.size() > Engine::kMaxBatch;
+         advances = advances.subspan(Engine::kMaxBatch))
+      AdvanceBatch(advances.first(Engine::kMaxBatch));
+    if (advances.empty())
+      return;
+    try {
+      std::vector<Session*> sessions;
+      std::vector<std::int32_t> tokens;
+      for (const auto& advance : advances) {
+        sessions.push_back(&Get(advance.state.get()).session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      engine_->Decode(sessions, tokens);
+      for (const auto& advance : advances)
+        Commit(Get(advance.state.get()), advance.token);
+    } catch (...) {
+      for (const auto& advance : advances) {
+        if (advance.failure == nullptr)
+          throw;
+        *advance.failure = std::current_exception();
+      }
+    }
+  }
+  [[nodiscard]] std::string HeldText(
+      const ext::TextRunnerState& state,
+      std::optional<Token> unadvanced) const override {
+    const auto& s = Get(state);
+    if (!s.reply)
+      return {};
+    OutputStream stream = s.stream;
+    if (unadvanced)
+      (void)Push(s, stream, *unadvanced);
+    return stream.Held();
+  }
+
+private:
+  [[nodiscard]] TokenId Special(std::string_view spelling) const {
+    const auto token = tokenizer_->FindSpecial(spelling);
+    if (!token)
+      throw std::runtime_error("tokenizer.json has no " +
+                               std::string(spelling));
+    return *token;
+  }
+  [[nodiscard]] bool IsStop(TokenId token) const {
+    return token == eot_ || token == end_of_text_;
+  }
+  /// With tool_choice "none" the prompt offers no tools.
+  static std::span<const ext::ChatTool> Tools(const ext::ChatRequest& request) {
+    if (request.tool_choice == ext::ChatRequest::ToolChoice::kNone)
+      return {};
+    return request.tools;
+  }
+  static RenderedPrompt Render(const ext::ChatRequest& request) {
+    const auto tools = Tools(request);
+    auto options = ResolveChatOptions(request.reasoning, !tools.empty());
+    options.current_date = Today();
+    return RenderChat(request.messages, tools, options);
+  }
+  [[nodiscard]] std::size_t PassRows(std::span<const Token> prompt,
+                                     std::size_t offset,
+                                     std::size_t budget) const {
+    return std::min({prompt.size() - offset, std::max<std::size_t>(budget, 1),
+                     std::size_t{engine_->options().pass_rows}});
+  }
+
+  [[nodiscard]] std::string Push(const State& state, OutputStream& stream,
+                                 TokenId token) const {
+    const std::string_view bytes = tokenizer_->Bytes(token);
+    if (!state.reply)
+      return std::string(bytes);
+    using Control = OutputStream::Control;
+    const Control control = token == start_                  ? Control::kStart
+                            : token == message_              ? Control::kMessage
+                            : token == eom_ || IsStop(token) ? Control::kEnd
+                                                             : Control::kNone;
+    return stream.Push(bytes, control);
+  }
+
+  /// Follows the thought budget and the output past an evaluated token.
+  void Commit(State& state, TokenId token) const {
+    auto& budget = state.budget;
+    const bool thinking = state.stream.InThought();
+    (void)Push(state, state.stream, token);
+    if (budget.forced_at < budget.forced.size()) {
+      ++budget.forced_at;
+      return;
+    }
+    if (thinking && !state.stream.InThought())
+      ++budget.closed;
+    else if (thinking)
+      ++budget.spent;
+    const auto& partial = budget.limit ? budget.limit->partial_utf8 : nullptr;
+    budget.mid_character =
+        partial && token < partial->size() && (*partial)[token];
+  }
+
+  /// The token that ends a thought whose budget is spent, if one must come
+  /// next. Takes the budget over from a request's fresh sampler.
+  [[nodiscard]] std::optional<TokenId> ForcedToken(
+      State& state, sampling::SamplerState& sampler) const {
+    auto& budget = state.budget;
+    if (sampler.config().reasoning_budget && state.reply) {
+      // Nothing was accepted yet, so a new sampler differs only in this.
+      auto config = sampler.config();
+      budget.limit = std::exchange(config.reasoning_budget, nullptr);
+      sampling::SamplerState fresh(std::move(config), sampler.history());
+      fresh.CopyDrawStateFrom(sampler);
+      sampler = std::move(fresh);
+    }
+    if (budget.forced_at < budget.forced.size())
+      return budget.forced[budget.forced_at];
+    if (!budget.limit || !state.stream.InThought() || budget.mid_character ||
+        budget.spent < budget.limit->tokens)
+      return std::nullopt;
+    // Without tools only the answer can follow. With them the model chooses,
+    // but a second spent thought must lead to an answer, or it could reopen
+    // thoughts forever; a grammar already prevents that.
+    const bool answer = !state.reply->tools ||
+                        (budget.closed != 0 && !sampler.config().constraint);
+    budget.forced = answer ? close_into_answer_ : close_thought_;
+    budget.forced_at = 0;
+    ++budget.closed;
+    return budget.forced.front();
+  }
+
+  static hip::ComponentCacheHooks Hooks() {
+    hip::ComponentCacheHooks out;
+    out.host_ceiling = [] { return ext::HostSnapshotCeilingBytes(); };
+    out.warn = [](std::string_view text) {
+      server::Logger::Warn("cache", text);
+    };
+    out.info = [](std::string_view text) {
+      server::Logger::Info("cache", text);
+    };
+    return out;
+  }
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources> CacheResources(
+      cache::ResourceLedger& ledger, hip::ComponentCacheHooks hooks) const {
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<CacheAdapter>(engine_, identity_, durable_), ledger,
+        std::move(hooks));
+  }
+
+  std::shared_ptr<Engine> engine_;
+  std::unique_ptr<Tokenizer> tokenizer_;
+  cache::Identity identity_;
+  bool durable_;
+  TokenId start_, message_, eom_, eot_, end_of_text_;
+  std::vector<TokenId> close_thought_, close_into_answer_;
+};
+
+/// Everything a checkpoint's meaning depends on. Without `artifact` it names
+/// this process's engine, so checkpoints stay in memory.
+cache::Identity Identity(const Engine& engine, const std::string& artifact) {
+  std::ostringstream text;
+  text << "schema=muse-glimmer-component-cache-v1\n"
+       << "state_abi=" << kStateAbi << "\nartifact=";
+  if (artifact.empty())
+    text << "process:" << &engine;
+  else
+    text << "sha256:" << artifact;
+  text << "\ncontext=" << engine.options().max_context
+       << "\npass_rows=" << engine.options().pass_rows
+       << "\nring_rows=" << engine.RingRows() << "\n";
+  const std::string out = text.str();
+  return {out.begin(), out.end()};
+}
+
+/// Hash of the configuration, tokenizer and weights.
+std::string Fingerprint(const std::filesystem::path& directory) {
+  std::set<std::filesystem::path> files{directory / "config.json",
+                                        directory / "tokenizer.json"};
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.path().extension() == ".safetensors")
+      files.insert(entry.path());
+  }
+  std::string list;
+  for (const auto& file : files)
+    list += file.filename().string() + "=" + crypto::Sha256FileHex(file) + "\n";
+  return crypto::Sha256Hex(
+      {reinterpret_cast<const std::uint8_t*>(list.data()), list.size()});
+}
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  const auto fail = [&](const std::string& why) {
+    if (error != nullptr)
+      *error = "Muse Glimmer: " + why;
+    return nullptr;
+  };
+  try {
+    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
+      return fail("speculative decoding is not supported yet");
+    if (!options.vision_model_path.empty())
+      return fail("images are not supported yet");
+    std::string why;
+    auto tokenizer = Tokenizer::FromDirectory(options.model_path, &why);
+    if (!tokenizer)
+      return fail(why);
+    const auto weights = ModelWeights::Open(options.model_path, &why);
+    if (!weights)
+      return fail(why);
+    const Config& config = weights->config;
+    if (tokenizer->size() != config.vocab_size)
+      return fail("tokenizer.json and config.json differ in vocabulary");
+    const std::uint32_t context =
+        options.max_context != 0
+            ? options.max_context
+            : std::min(config.context_length, kDefaultContext);
+    if (context > config.context_length)
+      return fail("the model's context is " +
+                  std::to_string(config.context_length) + " tokens");
+    const bool durable = !options.disk_cache.directory.empty();
+    std::string artifact;
+    if (durable)
+      artifact = options.disk_cache.model_artifact_fingerprint.empty()
+                     ? Fingerprint(options.model_path)
+                     : options.disk_cache.model_artifact_fingerprint;
+    auto model = rocm::DeviceModel::Upload(*weights, &why);
+    if (!model)
+      return fail(why);
+    auto engine = std::make_shared<Engine>(
+        std::move(model), EngineOptions{.max_context = context});
+    auto identity = Identity(*engine, artifact);
+    return std::make_shared<Runner>(std::move(engine), std::move(tokenizer),
+                                    std::move(identity), durable);
+  } catch (const std::exception& exception) {
+    return fail(exception.what());
+  }
+}
+
+}  // namespace gufo::models::muse_glimmer

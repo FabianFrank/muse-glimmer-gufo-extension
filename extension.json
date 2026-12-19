@@ -19,6 +19,7 @@
   ],
   "targets": {
     "gufo_muse_glimmer":            {"requires": []},
+    "gufo_muse_glimmer_core":       {"requires": []},
     "gufo_muse_glimmer_hip":        {"requires": ["hip"]},
     "gufo_muse_glimmer_reference":  {"requires": ["testing"]},
     "muse_glimmer_chat_template_test": {"requires": ["testing"], "role": "test"},
@@ -28,6 +29,7 @@
     "muse_glimmer_weights_test":    {"requires": ["testing"], "role": "test"},
     "muse_glimmer_projection_test": {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_executor_test":   {"requires": ["hip", "testing"], "role": "test"},
+    "muse_glimmer_session_test":    {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_gpu_probe":       {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_reference_probe": {"requires": ["testing"], "role": "test"}
   },

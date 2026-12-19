@@ -1,12 +1,11 @@
 # Muse Glimmer 1.5 30B, served from Meta's packed INT4 safetensors directory.
 
-# Host side: configuration, weight binding, text formats, registration.
+# Host side: configuration, weight binding, text formats.
 gufo_extension_target(
-  NAME gufo_muse_glimmer
+  NAME gufo_muse_glimmer_core
   SOURCES
     chat_template.cpp
     config.cpp
-    extension.cpp
     output_stream.cpp
     pretokenizer.cpp
     probe.cpp
@@ -18,27 +17,41 @@ gufo_extension_target(
     gufo_ext_runtime
     gufo_ext_core
 )
-if(TARGET gufo_muse_glimmer)
-  target_include_directories(gufo_muse_glimmer PUBLIC
+if(TARGET gufo_muse_glimmer_core)
+  target_include_directories(gufo_muse_glimmer_core PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
 endif()
 
 # Device side.
 gufo_extension_target(
   NAME gufo_muse_glimmer_hip
-  SOURCES hip/device_model.cpp hip/executor.cpp
-  LINK_LIBRARIES gufo_muse_glimmer gufo_ext_runtime gufo_ext_core gufo_ext_hip
+  SOURCES cache_adapter.cpp engine.cpp hip/device_model.cpp hip/executor.cpp
+    runner.cpp
+  LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_core
+    gufo_ext_cache gufo_ext_hip
 )
 if(TARGET gufo_muse_glimmer_hip)
   # A projection's rows must round the same at every batch width, so it keeps
   # strict floating-point semantics.
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
     SOURCES hip/attention.hip.cpp hip/layers.hip.cpp hip/packed_gemm.hip.cpp
-      hip/packed_gemv.hip.cpp
+      hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
     OPTIONS -O3 -fno-fast-math -ffp-contract=off
       -Wno-unused-command-line-argument)
   target_include_directories(gufo_muse_glimmer_hip PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
+endif()
+
+# Registration. Without HIP the provider recognizes the model but has no
+# runner.
+gufo_extension_target(
+  NAME gufo_muse_glimmer
+  SOURCES extension.cpp
+  LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_core
+)
+if(TARGET gufo_muse_glimmer AND TARGET gufo_muse_glimmer_hip)
+  target_link_libraries(gufo_muse_glimmer PRIVATE gufo_muse_glimmer_hip)
+  target_compile_definitions(gufo_muse_glimmer PRIVATE MUSE_GLIMMER_HIP)
 endif()
 
 # The CPU oracle the GPU kernels are tested against; validation builds only.
@@ -47,7 +60,7 @@ endif()
 gufo_extension_target(
   NAME gufo_muse_glimmer_reference
   SOURCES reference.cpp
-  LINK_LIBRARIES gufo_muse_glimmer gufo_ext_runtime
+  LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime
 )
 if(TARGET gufo_muse_glimmer_reference)
   find_package(OpenMP REQUIRED)
@@ -65,7 +78,7 @@ function(_muse_glimmer_test name)
   gufo_extension_target(
     NAME ${target}
     SOURCES tests/${name}_test.cpp
-    LINK_LIBRARIES ${ARGN} gufo_muse_glimmer gufo_ext_runtime)
+    LINK_LIBRARIES ${ARGN} gufo_muse_glimmer_core gufo_ext_runtime)
   if(TARGET ${target})
     target_compile_definitions(${target} PRIVATE
       MUSE_GLIMMER_FIXTURES="${GUFO_EXTENSION_BUILD_ROOT}/tests/fixtures")
@@ -81,7 +94,7 @@ _muse_glimmer_test(config)
 _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-foreach(name IN ITEMS projection executor)
+foreach(name IN ITEMS projection executor session)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
   if(TARGET muse_glimmer_${name}_test)
@@ -95,7 +108,7 @@ gufo_extension_target(
   NAME muse_glimmer_gpu_probe
   SOURCES tests/gpu_probe.cpp
   LINK_LIBRARIES gufo_muse_glimmer_hip gufo_muse_glimmer_reference
-    gufo_muse_glimmer gufo_ext_runtime gufo_ext_hip
+    gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_hip
 )
 if(TARGET muse_glimmer_gpu_probe)
   set_target_properties(muse_glimmer_gpu_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
@@ -105,7 +118,7 @@ endif()
 gufo_extension_target(
   NAME muse_glimmer_reference_probe
   SOURCES tests/reference_probe.cpp
-  LINK_LIBRARIES gufo_muse_glimmer_reference gufo_muse_glimmer gufo_ext_runtime
+  LINK_LIBRARIES gufo_muse_glimmer_reference gufo_muse_glimmer_core gufo_ext_runtime
 )
 if(TARGET muse_glimmer_reference_probe)
   set_target_properties(muse_glimmer_reference_probe PROPERTIES

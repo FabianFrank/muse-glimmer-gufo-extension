@@ -1,0 +1,266 @@
+// Sessions, their batches and their checkpoints, on a tiny random model.
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <gufo/ext/transfer_pool.hpp>
+#include <string>
+#include <vector>
+
+#include "cache_adapter.hpp"
+#include "check.hpp"
+#include "engine.hpp"
+#include "tiny_model.hpp"
+
+using namespace gufo::models::muse_glimmer;
+namespace cache = gufo::cache;
+
+namespace {
+
+class Guard final : public cache::MutationGuard {
+public:
+  void BeforeOverwrite(cache::ComponentId, cache::Rows, cache::Rows) override {
+    ++writes;
+  }
+  void BeforeRelease(cache::ComponentId, cache::Rows,
+                     cache::Rows) noexcept override {}
+  int writes{0};
+};
+
+struct Checkpoint {
+  std::vector<cache::ComponentPosition> positions;
+  std::vector<std::vector<std::byte>> bytes;
+};
+
+class Copies {
+public:
+  explicit Copies(cache::Adapter& adapter) : adapter_(adapter), pool_(4) {}
+
+  /// Copies in pieces of `step` rows, through pinned memory or not.
+  Checkpoint Capture(cache::Slot& slot, std::size_t step, bool pinned) {
+    Checkpoint out{.positions = adapter_.Positions(slot), .bytes = {}};
+    for (const auto& d : adapter_.Components()) {
+      auto& bytes = out.bytes.emplace_back();
+      if (!cache::HasRows(d.kind)) {
+        bytes.resize(d.state_bytes);
+        const auto lease = pool_.TryAcquire();
+        Wait(adapter_.CapturePrivate(slot, d.id, bytes, *lease));
+        continue;
+      }
+      const auto rows = out.positions.front().valid_rows;
+      const auto first = cache::FirstChunkRow(d, rows);
+      bytes.resize((rows - first) * d.row_bytes);
+      for (auto at = first; at < rows; at += step) {
+        const auto end = std::min<cache::Rows>(at + step, rows);
+        const std::span piece(bytes.data() + (at - first) * d.row_bytes,
+                              (end - at) * d.row_bytes);
+        const auto lease = pool_.TryAcquire();
+        if (pinned) {
+          const Pinned memory(piece.size());
+          Wait(adapter_.CopyRowsOut(slot, d.id, at, end,
+                                    {memory.data, piece.size()}, *lease));
+          std::memcpy(piece.data(), memory.data, piece.size());
+        } else {
+          Wait(adapter_.CopyRowsOut(slot, d.id, at, end, piece, *lease));
+        }
+      }
+    }
+    return out;
+  }
+
+  void Restore(cache::Slot& slot, const Checkpoint& from, std::size_t step) {
+    adapter_.BeginRestore(slot, from.positions);
+    CHECK(!slot.IsValid());
+    std::size_t i = 0;
+    for (const auto& d : adapter_.Components()) {
+      const auto& bytes = from.bytes[i++];
+      if (!cache::HasRows(d.kind)) {
+        const auto lease = pool_.TryAcquire();
+        Wait(adapter_.LoadPrivate(slot, d.id, bytes, *lease));
+        continue;
+      }
+      const auto rows = from.positions.front().valid_rows;
+      const auto first = cache::FirstChunkRow(d, rows);
+      for (auto at = first; at < rows; at += step) {
+        const auto end = std::min<cache::Rows>(at + step, rows);
+        const auto size = (end - at) * d.row_bytes;
+        const Pinned memory(size);
+        std::memcpy(memory.data, bytes.data() + (at - first) * d.row_bytes,
+                    size);
+        const auto lease = pool_.TryAcquire();
+        Wait(adapter_.CopyRowsIn(slot, d.id, at, end, {memory.data, size},
+                                 *lease));
+      }
+    }
+    CHECK(adapter_.Validate(slot, from.positions));
+    CHECK(slot.IsValid());
+  }
+
+private:
+  struct Pinned {
+    explicit Pinned(std::size_t size) {
+      void* memory = nullptr;
+      CHECK(hipHostMalloc(&memory, size) == hipSuccess);
+      data = static_cast<std::byte*>(memory);
+    }
+    ~Pinned() { (void)hipHostFree(data); }
+    Pinned(const Pinned&) = delete;
+    Pinned& operator=(const Pinned&) = delete;
+    std::byte* data;
+  };
+  static void Wait(cache::Completion done) {
+    CHECK(done.Wait() == cache::TransferResult::kSucceeded);
+  }
+  cache::Adapter& adapter_;
+  gufo::hip::TransferPool pool_;
+};
+
+}  // namespace
+
+int main() {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
+    return 77;
+  const test::TinyModel files;
+  std::string error;
+  const auto weights = ModelWeights::Open(files.path, &error);
+  CHECK(weights);
+  constexpr std::uint32_t kPass = 40;
+  const auto engine = std::make_shared<Engine>(
+      rocm::DeviceModel::Upload(*weights, &error),
+      EngineOptions{.max_context = 640, .pass_rows = kPass});
+  CacheAdapter adapter(engine, {1}, false);
+  Guard guard;
+  Copies copies(adapter);
+
+  std::vector<std::int32_t> tokens(600);
+  for (std::size_t i = 0; i < tokens.size(); ++i)
+    tokens[i] = static_cast<std::int32_t>((i * i + i / 3) % 16);
+  const auto session = [](cache::Slot& slot) -> Session& {
+    return dynamic_cast<CacheSlot&>(slot).session();
+  };
+  const auto prefill = [&](cache::Slot& slot, std::size_t end) {
+    Session& s = session(slot);
+    while (s.position < end) {
+      const auto rows = std::min<std::size_t>(end - s.position, kPass);
+      CHECK(
+          engine->Prefill(s, std::span(tokens).subspan(s.position, rows), {}));
+    }
+  };
+  /// Logits after each of `count` further tokens.
+  const auto decode = [&](cache::Slot& slot, std::size_t count) {
+    std::vector<float> out;
+    Session* s = &session(slot);
+    for (std::size_t i = 0; i < count; ++i) {
+      engine->Decode(std::span(&s, 1),
+                     std::span(tokens).subspan(s->position, 1));
+      out.insert(out.end(), s->logits.begin(), s->logits.end());
+    }
+    return out;
+  };
+
+  // A restored checkpoint continues exactly as its source does, from inside a
+  // key tile and after the ring wrapped, into a slot with other contents.
+  const auto source = adapter.CreateSlot(guard);
+  const auto target = adapter.CreateSlot(guard);
+  CHECK(engine->RingRows() < 200);
+  prefill(*target, 333);
+  for (const std::size_t end : {5U, 100U, 407U, 512U}) {
+    prefill(*source, end);
+    const auto logits = session(*source).logits;
+    const auto checkpoint = copies.Capture(*source, 7, true);
+    const auto again = copies.Capture(*source, 1000, false);
+    CHECK(checkpoint.bytes == again.bytes);
+    copies.Restore(*target, checkpoint, 11);
+    CHECK(session(*target).position == end);
+    CHECK(session(*target).logits == logits);
+    CHECK(decode(*target, 20) == decode(*source, 20));
+  }
+
+  // An incomplete restore is refused, and the slot recovers by a reset.
+  {
+    const auto checkpoint = copies.Capture(*source, 64, true);
+    adapter.BeginRestore(*target, checkpoint.positions);
+    CHECK(!adapter.Validate(*target, checkpoint.positions));
+    CHECK(!target->IsValid());
+    CHECK(adapter.Invalidate(*target) && target->IsValid());
+    CHECK(session(*target).position == 0);
+  }
+
+  // A checkpoint inside a pass equals the state of a pass that ends there,
+  // though later rows of the pass were written.
+  CHECK(adapter.Invalidate(*source));
+  prefill(*source, 400);
+  std::vector<Checkpoint> inside;
+  {
+    const std::vector<std::size_t> boundaries{403, 429};
+    Engine::PrefillControl control;
+    control.boundaries = boundaries;
+    control.reached = [&](std::size_t) {
+      inside.push_back(copies.Capture(*source, 64, true));
+    };
+    CHECK(engine->Prefill(session(*source),
+                          std::span(tokens).subspan(400, kPass), control));
+    CHECK(session(*source).position == 440 && inside.size() == 2);
+  }
+  copies.Restore(*target, inside[1], 64);
+  prefill(*target, 440);
+  const auto after = decode(*target, 8);
+  const auto straight = decode(*source, 8);
+  CHECK(after.size() == straight.size());
+  for (std::size_t i = 0; i < after.size(); ++i)
+    CHECK(std::fabs(after[i] - straight[i]) < 0.01F);
+
+  // A cancelled pass leaves the session where it was, and other sessions may
+  // decode between a pass's layers.
+  CHECK(adapter.Invalidate(*source));
+  CHECK(adapter.Invalidate(*target));
+  prefill(*source, 120);
+  prefill(*target, 120);
+  const auto expected = decode(*target, 12);
+  CHECK(adapter.Invalidate(*target));
+  prefill(*target, 120);
+  {
+    const auto before = session(*source).logits;
+    Engine::PrefillControl control;
+    control.cancelled = [] { return true; };
+    CHECK(!engine->Prefill(session(*source),
+                           std::span(tokens).subspan(120, kPass), control));
+    CHECK(session(*source).position == 120);
+    CHECK(session(*source).logits == before);
+    std::vector<float> got;
+    control.cancelled = {};
+    control.groups = 4;
+    control.yield = [&] {
+      const auto row = decode(*target, 4);
+      got.insert(got.end(), row.begin(), row.end());
+    };
+    CHECK(engine->Prefill(session(*source),
+                          std::span(tokens).subspan(120, kPass), control));
+    CHECK(got == expected);
+    const auto yielded = session(*source).logits;
+    CHECK(adapter.Invalidate(*source));
+    prefill(*source, 160);
+    CHECK(session(*source).logits == yielded);
+  }
+
+  // A batch of sessions at different positions computes what each would.
+  const auto third = adapter.CreateSlot(guard);
+  prefill(*third, 37);
+  std::vector<std::vector<float>> alone;
+  std::vector<Session*> batch;
+  std::vector<std::int32_t> next;
+  for (cache::Slot* slot : {source.get(), target.get(), third.get()}) {
+    const auto checkpoint = copies.Capture(*slot, 64, true);
+    alone.push_back(decode(*slot, 1));
+    copies.Restore(*slot, checkpoint, 64);
+    batch.push_back(&session(*slot));
+    next.push_back(tokens[batch.back()->position]);
+  }
+  engine->Decode(batch, next);
+  for (std::size_t i = 0; i < batch.size(); ++i)
+    CHECK(batch[i]->logits == alone[i]);
+  CHECK(guard.writes > 0);
+  return 0;
+}
