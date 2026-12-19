@@ -1,0 +1,36 @@
+     64016 tokens, 0 reused, 114.5 s, prefill 568 tok/s, decode 32.0 tok/s, finish stop
+     64016 tokens, 63488 reused, 2.0 s, prefill 415 tok/s, decode 42.4 tok/s, finish stop
+     64016 tokens, 63488 reused, 5.1 s, prefill 414 tok/s, decode 29.5 tok/s, finish stop
+     64016 tokens, 63488 reused, 3.0 s, prefill 415 tok/s, decode 31.1 tok/s, finish stop
+     64016 tokens, 63488 reused, 5.1 s, prefill 415 tok/s, decode 32.2 tok/s, finish stop
+     64016 tokens, 63488 reused, 2.4 s, prefill 415 tok/s, decode 45.9 tok/s, finish stop
+     64016 tokens, 63488 reused, 2.3 s, prefill 415 tok/s, decode 45.0 tok/s, finish stop
+     64016 tokens, 63488 reused, 3.3 s, prefill 414 tok/s, decode 32.3 tok/s, finish stop
+     64016 tokens, 63488 reused, 2.9 s, prefill 415 tok/s, decode 41.2 tok/s, finish stop
+     64016 tokens, 63488 reused, 5.4 s, prefill 415 tok/s, decode 32.6 tok/s, finish stop
+     64016 tokens, 63488 reused, 4.0 s, prefill 416 tok/s, decode 35.2 tok/s, finish stop
+ok   64000: 11 of 11 facts
+     64025 tokens, 63488 reused, 6.2 s, prefill 420 tok/s, decode 40.0 tok/s, finish stop
+ok   64000: all in order
+     64023 tokens, 63488 reused, 3.1 s, prefill 419 tok/s, decode 42.9 tok/s, finish stop
+ok   64000: sum of two
+     64021 tokens, 63488 reused, 5.5 s, prefill 418 tok/s, decode 28.3 tok/s, finish stop
+ok   64000: an absent one
+     249445 tokens, 0 reused, 677.4 s, prefill 369 tok/s, decode 28.0 tok/s, finish stop
+     249445 tokens, 247808 reused, 9.3 s, prefill 243 tok/s, decode 27.3 tok/s, finish stop
+     249445 tokens, 247808 reused, 9.4 s, prefill 242 tok/s, decode 25.7 tok/s, finish stop
+     249445 tokens, 247808 reused, 8.4 s, prefill 240 tok/s, decode 40.4 tok/s, finish stop
+     249445 tokens, 247808 reused, 11.8 s, prefill 243 tok/s, decode 26.5 tok/s, finish stop
+     249445 tokens, 247808 reused, 8.7 s, prefill 242 tok/s, decode 33.6 tok/s, finish stop
+     249445 tokens, 247808 reused, 12.1 s, prefill 239 tok/s, decode 25.1 tok/s, finish stop
+     249445 tokens, 247808 reused, 8.9 s, prefill 243 tok/s, decode 30.7 tok/s, finish stop
+     249445 tokens, 247808 reused, 9.1 s, prefill 240 tok/s, decode 29.8 tok/s, finish stop
+     249445 tokens, 247808 reused, 12.4 s, prefill 241 tok/s, decode 26.6 tok/s, finish stop
+     249445 tokens, 247808 reused, 8.8 s, prefill 242 tok/s, decode 31.1 tok/s, finish stop
+ok   250000: 11 of 11 facts
+     249454 tokens, 247808 reused, 13.6 s, prefill 243 tok/s, decode 30.7 tok/s, finish stop
+ok   250000: all in order
+     249452 tokens, 247808 reused, 8.6 s, prefill 241 tok/s, decode 44.3 tok/s, finish stop
+ok   250000: sum of two
+     249450 tokens, 247808 reused, 13.0 s, prefill 244 tok/s, decode 19.8 tok/s, finish stop
+ok   250000: an absent one

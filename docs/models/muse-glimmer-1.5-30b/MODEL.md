@@ -167,7 +167,9 @@ released; it can be turned off. Gates for a kernel change:
   exact`). Drafting relies on it.
 - Greedy and seeded replies are identical with and without drafting
   (`tools/check_serving.py ... drafting`).
-- Mean KL against the CPU reference no worse than in
-  [QUALITY.md](QUALITY.md).
+- Mean KL and perplexity against transformers no worse than in
+  [QUALITY.md](QUALITY.md) (`tools/compare_text.py`). With the trained rounding, a KL
+  of 0.02 to 0.08 depending on the text is noise: judge it against transformers'
+  distance from itself (`--nudged`, E7).
 - The vision reference agrees with transformers, and the GPU encoder is closer
   to it than bfloat16 is (`tools/compare_vision.py`).

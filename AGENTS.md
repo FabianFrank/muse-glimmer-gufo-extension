@@ -50,12 +50,14 @@ reply. These need the released weights:
 | Change | Run |
 | --- | --- |
 | Kernels, executor, attention | `muse_glimmer_draft_probe MODEL DRAFT exact PROMPT...` |
+| Text kernels, accuracy | `tools/compare_text.py --probe PROBE --model MODEL --out DIR TEXT...` |
 | Drafter | `muse_glimmer_draft_probe MODEL DRAFT reference 40 PROMPT...` |
 | Vision encoder | `tools/compare_vision.py --probe PROBE --model MODEL IMAGE` |
 | Sampling, drafting | `tools/check_serving.py ... drafting` |
 | Chat template, output stream, grammars | `tools/check_serving.py ... chat` |
 | Image prompts | `tools/check_serving.py ... images` |
 | Sessions, prompt cache | `tools/check_serving.py ... cache` |
+| Long contexts | `tools/check_serving.py ... --text TEXT long` |
 
 Show that a new regression test fails without the fix. INT8 rounding hides most
 small errors, so compare values before they are rounded (E4).

@@ -45,6 +45,19 @@ bench`):
 Computing the drafter's context adds about 1 ms to a forward and lowers prefill
 from 730 to 720 tok/s.
 
+## Long prompts, served
+
+`tools/check_serving.py long`, with drafting. A question after the first reuses
+the text from the prompt cache:
+
+| Prompt | Read | First answer after | Later answers after |
+| ---: | ---: | ---: | ---: |
+| 64,016 tokens | 568 tok/s | 115 s | 2 to 6 s |
+| 249,445 tokens | 369 tok/s | 11 min 17 s | 8 to 14 s |
+
+Answers are short, and decode at 28 to 46 tok/s at 64,016 tokens and 20 to 44 at
+249,445.
+
 ## llama.cpp
 
 `e922afc6e` (ROCm) with Meta's INT4 GGUF and DFlash drafter, December 18, 2026.
