@@ -13,6 +13,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E6 | Binary16 vision encoder | 3.2e-2 from FP32, where bfloat16 is 1.8e-1 | retained |
 | E7 | Text model against transformers on 8,192-token texts | as close as transformers is to itself; the trained rounding costs 0.027 nats on code | analysis |
 | E8 | Matrix cores and a grouped weight layout for 1 to 16 rows | 16 rows 139 → 70 ms, a draft 27.3 → 19.9 ms | retained |
+| E9 | The drafter's bfloat16 product on the matrix cores | 770 → 120 µs a launch, about 7 ms of a draft | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -180,3 +181,25 @@ before, after, after, before:
 Rejected on the way: reading each row's codes once and exchanging them between
 the halves of a wave (no change), blocks of 64 and 32 weight rows (no gain, and
 8% slower), and keeping two or three groups of weights in flight (no gain).
+
+## E9: the drafter's bfloat16 product
+
+The matrices that steer the drafter's convolutions stay in bfloat16. Each of the
+ten products per draft read 22 MB in 770 µs, 29 GB/s: every wave loaded the same
+FP32 inputs again for its one matrix row. They now use `PackedGemv`'s scheme, with
+the bfloat16 matrix cores, shared inputs and rows grouped at upload. A launch
+takes 120 µs.
+
+The inputs are rounded to bfloat16, as they were in training. The CPU reference
+now rounds them too, and the two agree as before. Tokens of the best chain that
+match the model's own reply, over 40 positions:
+
+| Reply | Trained activations, CPU | INT8, CPU | INT8, GPU |
+| --- | ---: | ---: | ---: |
+| Code | 9.18 | 9.30 | 9.20 |
+| Maths | 5.22 | 5.50 | 5.72 |
+| Prose | 1.70 | 1.70 | 1.77 |
+
+The matrix cores add less exactly than FP32 code does. For sums of 6,656 products
+of unit normals the error is 9e-4 rms, against 7e-5 for a chain of `fmaf`, without
+bias. Binary16 operands behave alike. Tests of such products need room for it.

@@ -198,9 +198,17 @@ float Brain(const std::uint8_t* data, std::size_t index) {
   return std::bit_cast<float>(std::uint32_t{bits} << 16U);
 }
 
-/// y = x M^T for a bfloat16 M of `rows` rows.
-Rows MultiplyBrain(const std::uint8_t* matrix, std::uint32_t rows,
-                   const Rows& x) {
+/// `value` rounded to bfloat16, ties to even.
+float RoundBrain(float value) {
+  const auto bits = std::bit_cast<std::uint32_t>(value);
+  return std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16U & 1U)) &
+                              0xFFFF0000U);
+}
+
+/// y = x M^T for a bfloat16 M of `rows` rows, with x rounded to bfloat16 as in
+/// training.
+Rows MultiplyBrain(const std::uint8_t* matrix, std::uint32_t rows, Rows x) {
+  std::ranges::transform(x.values, x.values.begin(), RoundBrain);
   Rows y(x.count, rows);
 #pragma omp parallel
   {

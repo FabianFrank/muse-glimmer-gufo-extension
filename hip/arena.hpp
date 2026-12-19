@@ -33,9 +33,11 @@ public:
   DeviceMatrix Add(const PackedMatrix& m) {
     DeviceMatrix out{.rows = m.rows, .cols = m.cols};
     out.codes = static_cast<const std::uint32_t*>(
-        AddGrouped(m.codes, m, kGroupSize / 2));
-    out.scale = static_cast<const std::uint16_t*>(AddGrouped(m.scale, m, 2));
-    out.offset = static_cast<const std::uint16_t*>(AddGrouped(m.offset, m, 2));
+        AddGrouped(m.codes, m.rows, m.cols / kGroupSize, kGroupSize / 2));
+    out.scale = static_cast<const std::uint16_t*>(
+        AddGrouped(m.scale, m.rows, m.cols / kGroupSize, 2));
+    out.offset = static_cast<const std::uint16_t*>(
+        AddGrouped(m.offset, m.rows, m.cols / kGroupSize, 2));
     return out;
   }
   /// In the file's order, for looking rows up.
@@ -52,33 +54,20 @@ public:
     return static_cast<const float*>(
         Add(values.data(), values.size() * sizeof(float)));
   }
-  /// Rotary turns per position of each pair of a head.
-  const double* AddTurns(double theta) {
-    std::vector<double> turns(kHeadDim / 2);
-    for (std::size_t p = 0; p < turns.size(); ++p)
-      turns[p] = std::pow(theta, -2.0 * static_cast<double>(p) / kHeadDim) /
-                 (2.0 * std::numbers::pi);
-    return static_cast<const double*>(
-        Add(turns.data(), turns.size() * sizeof(double)));
-  }
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
-
-private:
-  /// GroupRows of `unit` bytes per 256 columns, a stage at a time.
-  const void* AddGrouped(const std::uint8_t* source, const PackedMatrix& m,
-                         std::size_t unit) {
-    const std::size_t units = m.cols / kGroupSize;
+  /// GroupRows of [rows][units] elements of `unit` bytes, a stage at a time.
+  const void* AddGrouped(const std::uint8_t* source, std::size_t count,
+                         std::size_t units, std::size_t unit) {
     const std::size_t row = units * unit;
     std::uint8_t* const at = base_ == nullptr ? nullptr : base_ + size_;
-    size_ += (m.rows * row + 255) / 256 * 256;
+    size_ += (count * row + 255) / 256 * 256;
     if (at == nullptr)
       return at;
     constexpr std::size_t kThreads = 16;
     const std::size_t share =
         std::max<std::size_t>(1, kStageBytes / kThreads / (row * kRowGroup)) *
         kRowGroup;
-    for (std::size_t first = 0; first < m.rows; first += share * kThreads) {
-      const std::size_t rows = std::min(share * kThreads, m.rows - first);
+    for (std::size_t first = 0; first < count; first += share * kThreads) {
+      const std::size_t rows = std::min(share * kThreads, count - first);
       stage_.resize(std::max(stage_.size(), rows * row));
       {
         std::vector<std::jthread> workers;
@@ -94,6 +83,18 @@ private:
     }
     return at;
   }
+  /// Rotary turns per position of each pair of a head.
+  const double* AddTurns(double theta) {
+    std::vector<double> turns(kHeadDim / 2);
+    for (std::size_t p = 0; p < turns.size(); ++p)
+      turns[p] = std::pow(theta, -2.0 * static_cast<double>(p) / kHeadDim) /
+                 (2.0 * std::numbers::pi);
+    return static_cast<const double*>(
+        Add(turns.data(), turns.size() * sizeof(double)));
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+private:
   static void Check(hipError_t status) {
     if (status != hipSuccess)
       throw std::runtime_error(std::string("weight upload: ") +

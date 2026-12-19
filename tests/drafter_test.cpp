@@ -4,8 +4,10 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -54,12 +56,71 @@ double Compare(const rocm::DraftLattice& got, const DraftReference::Block& want,
   return worst;
 }
 
+/// MultiplyBrain against exact sums, for partial groups and tiles.
+void TestMultiplyBrain(std::uint32_t m, std::uint32_t cols,
+                       std::uint32_t rows) {
+  std::mt19937 random(m + cols + rows);
+  std::normal_distribution<float> normal;
+  const auto round = [](float value) {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    return static_cast<std::uint16_t>((bits + 0x7FFF + (bits >> 16 & 1)) >> 16);
+  };
+  const auto widen = [](std::uint16_t bits) {
+    return std::bit_cast<float>(std::uint32_t{bits} << 16);
+  };
+  std::vector<std::uint16_t> matrix(std::size_t{m} * cols), grouped(matrix);
+  for (auto& value : matrix)
+    value = round(normal(random));
+  rocm::GroupRows(reinterpret_cast<const std::uint8_t*>(matrix.data()),
+                  reinterpret_cast<std::uint8_t*>(grouped.data()), m,
+                  cols / rocm::kBrainUnit, std::size_t{2} * rocm::kBrainUnit);
+  const std::size_t outputs = std::size_t{rows + 1} * m;
+  std::uint16_t* d_matrix = nullptr;
+  float* d_x = nullptr;
+  float* d_y = nullptr;
+  CHECK(hipHostMalloc(&d_matrix, matrix.size() * 2) == hipSuccess);
+  CHECK(hipHostMalloc(&d_x, std::size_t{rows} * cols * 4) == hipSuccess);
+  CHECK(hipHostMalloc(&d_y, outputs * 4) == hipSuccess);
+  std::ranges::copy(grouped, d_matrix);
+  for (std::size_t i = 0; i < std::size_t{rows} * cols; ++i)
+    d_x[i] = normal(random);
+  std::fill_n(d_y, outputs, 12345.0F);
+  rocm::MultiplyBrain(d_matrix, m, d_x, d_y, rows, cols, nullptr);
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  double worst = 0.0;
+  for (std::size_t t = 0; t < rows; ++t) {
+    for (std::size_t r = 0; r < m; ++r) {
+      double sum = 0.0;
+      double size = 0.0;
+      for (std::size_t i = 0; i < cols; ++i) {
+        const double term = double{widen(matrix[r * cols + i])} *
+                            widen(round(d_x[t * cols + i]));
+        sum += term;
+        size += std::fabs(term);
+      }
+      worst = std::max(worst, std::fabs(sum - d_y[t * m + r]) / size);
+    }
+  }
+  std::printf("bfloat16 %u x %u, %u rows: largest relative error %.2e\n", m,
+              cols, rows, worst);
+  // The matrix core's own sums are this coarse: about 1e-6 of the summed
+  // sizes at 6,656 columns, without bias.
+  CHECK(worst < 4e-6);
+  for (std::size_t i = std::size_t{rows} * m; i < outputs; ++i)
+    CHECK(d_y[i] == 12345.0F);
+  (void)hipHostFree(d_matrix);
+  (void)hipHostFree(d_x);
+  (void)hipHostFree(d_y);
+}
+
 }  // namespace
 
 int main() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
     return 77;
+  TestMultiplyBrain(300, 6656, 31);
+  TestMultiplyBrain(1664, 576, 16);
   const test::TinyModel files;
   const test::TinyDraft draft_files;
   std::string error;

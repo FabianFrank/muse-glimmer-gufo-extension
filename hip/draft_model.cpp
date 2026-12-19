@@ -41,11 +41,14 @@ void Place(const DraftWeights& weights, const std::vector<Columns>& fuse,
     return static_cast<const std::uint16_t*>(arena.Add(data, count * 2));
   };
   const std::size_t hidden = c.hidden_size;
+  const auto grouped = [&](const std::uint8_t* data, std::size_t rows) {
+    return static_cast<const std::uint16_t*>(arena.AddGrouped(
+        data, rows, hidden / kBrainUnit, std::size_t{2} * kBrainUnit));
+  };
   const auto conv = [&](const DraftConv& from) -> DeviceConv {
     const std::size_t parts = std::size_t{2} * kConvTaps;
-    return {
-        .base = brain(from.base, parts * hidden),
-        .projection = brain(from.projection, parts * c.ConvGroups() * hidden)};
+    return {.base = brain(from.base, parts * hidden),
+            .projection = grouped(from.projection, parts * c.ConvGroups())};
   };
   out->fuse.clear();
   for (const Columns& part : fuse)
@@ -53,7 +56,7 @@ void Place(const DraftWeights& weights, const std::vector<Columns>& fuse,
   out->context_norm = arena.Add(weights.context_norm);
   out->output_norm = arena.Add(weights.output_norm);
   out->turns = arena.AddTurns(c.rope_theta);
-  out->selector = brain(weights.selector, c.rank * hidden);
+  out->selector = grouped(weights.selector, c.rank);
   out->predecessor =
       brain(weights.predecessor, std::size_t{c.vocab_size} * c.rank);
   out->successor = brain(weights.successor, std::size_t{c.vocab_size} * c.rank);

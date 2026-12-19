@@ -15,7 +15,7 @@ namespace gufo::models::muse_glimmer::rocm {
 /// DraftConv in device memory.
 struct DeviceConv {
   const std::uint16_t* base{nullptr};
-  const std::uint16_t* projection{nullptr};
+  const std::uint16_t* projection{nullptr};  ///< For MultiplyBrain.
 };
 
 struct DraftLayer {
@@ -49,7 +49,7 @@ public:
   const float* output_norm{nullptr};
   std::vector<DraftLayer> layers;
   const double* turns{nullptr};  ///< Rotary turns per position of each pair.
-  const std::uint16_t* selector{nullptr};
+  const std::uint16_t* selector{nullptr};  ///< For MultiplyBrain.
   const std::uint16_t* predecessor{nullptr};
   const std::uint16_t* successor{nullptr};
   std::size_t bytes{0};

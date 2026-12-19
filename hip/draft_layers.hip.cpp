@@ -37,43 +37,106 @@ __global__ void __launch_bounds__(kThreads)
     out[at + i] = x[at + i] * scale * gain[i];
 }
 
-constexpr std::uint32_t kBrainRows = 16;
+using v16y = __bf16 __attribute__((ext_vector_type(16)));
 
-/// One wave per matrix row and kBrainRows input rows; a lane takes two
-/// consecutive columns of every 64.
+/// Four values rounded to bfloat16, ties to even.
+__device__ __forceinline__ uint2 ToBrain(float4 x) {
+  const auto round = [](float value) {
+    const auto bits = __builtin_bit_cast(std::uint32_t, value);
+    return (bits + 0x7FFFU + (bits >> 16 & 1U)) >> 16;
+  };
+  return make_uint2(round(x.x) | round(x.y) << 16, round(x.z) | round(x.w)
+                                                                    << 16);
+}
+
+/// One block per group of kRowGroup matrix rows and tile of 16 input rows, a
+/// wave per 16 matrix rows; lanes and elements as in PackedGemv.
 __global__ void __launch_bounds__(kThreads)
-    BrainKernel(const std::uint32_t* __restrict__ matrix, std::uint32_t m,
-                const float* __restrict__ x, float* __restrict__ y,
-                std::uint32_t rows, std::uint32_t cols) {
-  const std::uint32_t job = blockIdx.x * kWaves + threadIdx.x / kLanes;
-  const std::uint32_t row = job % m;
-  const std::uint32_t first = job / m * kBrainRows;
-  if (first >= rows)
-    return;
-  const std::uint32_t lane = threadIdx.x % kLanes;
-  const std::uint32_t count = min(rows - first, kBrainRows);
-  matrix += std::size_t{row} * (cols / 2);
-  x += std::size_t{first} * cols;
-  float total[kBrainRows] = {};
-  for (std::uint32_t pair = lane; pair < cols / 2; pair += kLanes) {
-    const std::uint32_t both = matrix[pair];
-    const float low = __builtin_bit_cast(float, both << 16);
-    const float high = __builtin_bit_cast(float, both & 0xFFFF0000U);
+    BrainKernel(const uint4* __restrict__ matrix, int m,
+                const float4* __restrict__ x, float* __restrict__ y, int rows,
+                int cols) {
+  constexpr int kTile = 16;
+  constexpr int kStage = static_cast<int>(kBrainUnit);
+  constexpr int kChunks = kStage / 8;  // of a matrix row
+  constexpr int kParts = kStage / 4;   // of an input row
+  static_assert(kTile * kParts == static_cast<int>(kThreads));
+  // Two stages of columns: one in use while the next is written.
+  __shared__ uint2 s_x[2][kTile][kParts];
+  constexpr int kTall = static_cast<int>(kRowGroup);
+  const int groups = (m + kTall - 1) / kTall;
+  const int index = static_cast<int>(blockIdx.x);
+  const int first = index % groups * kTall;
+  const int row0 = index / groups * kTile;
+  const int tall = min(kTall, m - first);
+  const int count = min(kTile, rows - row0);
+  const int stages = cols / kStage;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int sub = lane % kTile;
+  const int half = lane / kTile;
+  const int tile = tid / 32 * kTile;
+  const bool live = tile + sub < tall;
+  const uint4* const from = matrix + std::size_t(first) * (cols / 8) +
+                            (live ? tile + sub : 0) * kChunks;
+  const int x_row = tid / kParts;
+  const int x_part = tid % kParts;
+  const float4* const x_from =
+      x + std::size_t(row0 + x_row) * (cols / 4) + x_part;
+  // Pairs of parts are permuted so that a read covers every bank.
+  const auto bank = [](int row, int part) { return part ^ (row % 8 * 2); };
+
+  uint2 x_next = make_uint2(0, 0);
+  const auto fetch = [&](int stage) {
+    if (x_row < count)
+      x_next = ToBrain(x_from[stage * kParts]);
+  };
+  uint4 next[kChunks];
+  const auto fetch_matrix = [&](int stage) {
 #pragma unroll
-    for (std::uint32_t t = 0; t < kBrainRows; ++t) {
-      if (t < count) {
-        const auto* in = reinterpret_cast<const float2*>(
-            x + std::size_t{t} * cols + std::size_t{2} * pair);
-        const float2 two = *in;
-        total[t] = fmaf(two.x, low, fmaf(two.y, high, total[t]));
-      }
+    for (int c = 0; c < kChunks; ++c)
+      next[c] = from[std::size_t(stage) * tall * kChunks + c];
+  };
+  v8f sum{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  fetch(0);
+  fetch_matrix(0);
+  s_x[0][x_row][bank(x_row, x_part)] = x_next;
+  if (stages > 1)
+    fetch(1);
+  for (int stage = 0; stage < stages; ++stage) {
+    uint4 now[kChunks];
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c)
+      now[c] = next[c];
+    if (stage + 1 < stages)
+      fetch_matrix(stage + 1);
+    __syncthreads();
+    if (stage + 1 < stages)
+      s_x[(stage + 1) % 2][x_row][bank(x_row, x_part)] = x_next;
+    if (stage + 2 < stages)
+      fetch(stage + 2);
+    // Keeps the loads above the products, which then hide their latency.
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for (int c = 0; c < kChunks; c += 2) {
+      const uint4 a[2] = {now[c], now[c + 1]};
+      uint2 q[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        q[i] = s_x[stage % 2][sub][bank(sub, c * 2 + i)];
+      v16y left;
+      v16y right;
+      __builtin_memcpy(&left, a, sizeof(left));
+      __builtin_memcpy(&right, q, sizeof(right));
+      sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(left, right, sum);
     }
   }
+  if (sub >= count)
+    return;
 #pragma unroll
-  for (std::uint32_t t = 0; t < kBrainRows; ++t) {
-    const float sum = WaveSum(total[t]);
-    if (lane == 0 && t < count)
-      y[std::size_t{first + t} * m + row] = sum;
+  for (int i = 0; i < 8; ++i) {
+    const int row = tile + 2 * i + half;
+    if (row < tall)
+      y[std::size_t(row0 + sub) * m + first + row] = sum[i];
   }
 }
 
@@ -224,11 +287,14 @@ void ResidualNorm(float* x, const float* add, const float* gain, float eps,
 void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
                    float* y, std::uint32_t rows, std::uint32_t cols,
                    hipStream_t stream) {
-  if (cols % 2 != 0)
-    throw std::invalid_argument("MultiplyBrain: odd width");
-  const std::uint32_t jobs = (rows + kBrainRows - 1) / kBrainRows * m;
-  BrainKernel<<<(jobs + kWaves - 1) / kWaves, kThreads, 0, stream>>>(
-      reinterpret_cast<const std::uint32_t*>(matrix), m, x, y, rows, cols);
+  if (cols % kBrainUnit != 0)
+    throw std::invalid_argument("MultiplyBrain: unsupported width");
+  const std::uint32_t blocks =
+      (m + kRowGroup - 1) / kRowGroup * ((rows + 15) / 16);
+  BrainKernel<<<blocks, kThreads, 0, stream>>>(
+      reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
+      reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
+      static_cast<int>(cols));
   CheckLaunch("MultiplyBrain");
 }
 

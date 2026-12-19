@@ -25,7 +25,11 @@ void ResidualNorm(float* x, const float* add, const float* gain, float eps,
                   float* out, std::uint32_t rows, std::uint32_t cols,
                   hipStream_t stream);
 
-/// y [rows][m] = x M^T for a bfloat16 M [m][cols].
+/// Columns of a bfloat16 matrix that stay together when its rows are grouped.
+inline constexpr std::uint32_t kBrainUnit = 64;
+
+/// y [rows][m] = x M^T, with x rounded to bfloat16, for a bfloat16 M [m][cols]
+/// stored by GroupRows in units of kBrainUnit columns.
 void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
                    float* y, std::uint32_t rows, std::uint32_t cols,
                    hipStream_t stream);
