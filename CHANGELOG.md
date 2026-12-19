@@ -8,3 +8,7 @@
 - Add the GPU INT4 projection for decode and draft verification.
 - Add the GPU INT4 projection for prefill.
 - Add the GPU forward pass: attention, norms, KV caches and the executor.
+- Add the tokenizer, the chat template and the translation of the model's
+  addressed messages into reasoning, answers and tool calls.
+- Serve the model: sessions, batched decode, prompt reuse from memory and disk,
+  output grammars and reasoning budgets.

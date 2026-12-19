@@ -10,20 +10,38 @@ Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
 ## Status
 
-**In development: it cannot generate text yet.** The GPU forward
-pass works, but there is no tokenizer or text runner.
+**In development.** Text generation works: chat, tool calls, JSON schemas,
+reasoning effort and budgets, prompt reuse from memory or disk, and up to eight
+requests decoding together. Drafting and images are missing.
 
 | Part | State |
 | --- | --- |
 | Configuration, weight loading, directory probe | Done |
 | CPU reference, with the trained INT8 activation and INT4 KV rounding | Done |
-| Tokenizer, chat template, tool calls | Not started |
+| Tokenizer, chat template, tool calls | Done |
 | GPU INT4 projection for decode (1 to 16 rows) | Done |
 | GPU INT4 projection for prefill | Done |
 | GPU forward pass (prefill, decode, verification batches) | Done |
-| Sessions, prompt cache, serving | Not started |
+| Sessions, prompt cache, serving | Done |
 | DFlash2 drafting | Not started |
 | Images and video | Not started |
+
+## Use
+
+```sh
+gufo serve llm --model /path/to/Muse-Glimmer-1.5-30B-INT4 --context 65536
+```
+
+- The model is the downloaded directory, not a file. Without `--context`, a
+  session holds 262,144 tokens and takes 3.8 GB; the model's limit is 1,048,576.
+- Reasoning effort sets the template's reasoning strength: `low` 8, `medium`
+  32, `high` 256, `xhigh` and the default 512. With thinking off the model
+  answers directly, except when tools are offered: it then reasons at strength
+  8, because it has to choose between answering and calling.
+- With tools, automatic choice and parallel calls allowed, calls are not
+  constrained by a grammar. `tool_choice: required` and
+  `parallel_tool_calls: false` are.
+- `--cache-disk` hashes the weights at startup, which takes a few seconds.
 
 ## Reference check
 
@@ -51,6 +69,11 @@ reach the 2,048-token sliding window.
 | 16,384 | 641 tok/s | 14.42 tok/s | 77.4 ms |
 | 32,768 | 596 tok/s | 14.13 tok/s | 79.9 ms |
 
+Through `gufo bench`, which adds sampling and the server, 2,048 tokens prefill
+at 729 tok/s and decode runs at 14.4 tok/s. A repeated 14,578-token prompt
+starts from the cache in milliseconds instead of 21 seconds. While a long
+prompt is read, other requests get a token about every 290 ms.
+
 Batches of up to 16 tokens give exactly the logits of one token at a time.
 Against the CPU reference on 384 tokens of English documentation, decode has a
 mean KL divergence of 0.032 and the same top token in 362 positions. That is
@@ -68,9 +91,13 @@ ctest --preset gpu-full -R '^muse_glimmer\.' --output-on-failure
 ```
 
 Run these in a Gufo checkout, in its `nix develop` shell. `flake.nix` pins the
-Gufo revision used. The tests need no model files.
+Gufo revision used. The tests need no model files, except that the tokenizer
+test is skipped unless `MUSE_GLIMMER_MODEL` names the model directory.
+`tools/make_text_fixtures.py` regenerates the text fixtures from it.
 
 ## License
 
-The source is MIT licensed ([LICENSE](LICENSE)). The weights are downloaded
+The source is MIT licensed ([LICENSE](LICENSE)). The pre-tokenizer and its
+Unicode tables come from Gufo's Inkling 2 support
+([LICENSES/inkling2-gufo.txt](LICENSES/inkling2-gufo.txt)). The weights are downloaded
 separately under Meta's terms (Apache 2.0, with a usage policy).
