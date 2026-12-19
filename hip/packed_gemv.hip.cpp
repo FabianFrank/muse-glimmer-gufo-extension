@@ -1,6 +1,7 @@
 #include "hip/packed_gemv.hpp"
 
-#include <utility>
+#include <algorithm>
+#include <cstring>
 
 #include "hip/device.hip.hpp"
 
@@ -31,76 +32,123 @@ __global__ void QuantizeKernel(const float* x, DeviceActivations out,
   }
 }
 
-/// One wave per weight row. Lane l reads word l of every group, so a wave
-/// reads the row's codes front to back in whole 128-byte lines.
-template<std::uint32_t kRows>
-__global__ void GemvKernel(const std::uint32_t* __restrict__ codes,
-                           const std::uint16_t* __restrict__ scales,
-                           const std::uint16_t* __restrict__ offsets,
-                           const std::uint32_t* __restrict__ x,
-                           const float* __restrict__ x_sums,
-                           const float* __restrict__ x_scales,
-                           float* __restrict__ y, std::uint32_t m,
-                           std::uint32_t cols) {
-  const std::uint32_t row =
-      blockIdx.x * (kThreads / kLanes) + threadIdx.x / kLanes;
-  if (row >= m)
-    return;
-  const std::uint32_t lane = threadIdx.x % kLanes;
-  const std::uint32_t groups = cols / kGroup;
-  const std::uint32_t x_stride = cols / 4;
-  codes += std::size_t{row} * (cols / 8) + lane;
-  scales += std::size_t{row} * groups;
-  offsets += std::size_t{row} * groups;
+using v4i = int __attribute__((ext_vector_type(4)));
+using v8i = int __attribute__((ext_vector_type(8)));
 
-  float total[kRows];
-  for (float& value : total)
-    value = 0.0F;
-  // Every supported width has an even number of groups.
-  for (std::uint32_t g = 0; g < groups; g += 2) {
-    const std::uint32_t word[2] = {codes[g * kLanes], codes[(g + 1) * kLanes]};
-    const float scale[2] = {Half(scales[g]), Half(scales[g + 1])};
+/// One block per group of weight rows, a wave per 16 of them, for one tile of
+/// 16 activation rows. Lanes l and l + 16 hold weight row l and activation row
+/// l of their tiles; element i of a product is weight row 2 i + l / 16.
+__global__ void __launch_bounds__(kThreads)
+    GemvKernel(Parts parts, const uint4* __restrict__ x,
+               const float* __restrict__ x_sums,
+               const float* __restrict__ x_scales, int cols, int rows) {
+  constexpr int kTile = 16;
+  constexpr int kChunks = 8;  // of 32 columns in a group of 256
+  // Two stages of 256 columns: one in use while the next is written.
+  __shared__ uint4 s_x[2][kTile][2 * kChunks];
+  __shared__ float2 s_scale[2][kRowGroup];  // scale, scale * offset
+  __shared__ float s_sum[2][kTile];
+  const PartRows w = FindRows(parts, static_cast<int>(blockIdx.x), cols);
+  const int groups = cols / static_cast<int>(kGroup);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int sub = lane % kTile;
+  const int half = lane / kTile;
+  const int tile = tid / 32 * kTile;
+  const bool live = tile + sub < w.tall;
+  const uint4* const codes = w.codes + (live ? tile + sub : 0) * kChunks;
+  // Chunks are permuted so that a read of one per row covers every bank.
+  const auto bank = [](int row, int chunk) { return chunk ^ (row % 8); };
+
+  // This thread's share of the next stage.
+  const int x_row = tid / kTile;
+  const int x_chunk = tid % kTile;
+  uint4 x_next;
+  float2 scale_next = make_float2(0.0F, 0.0F);
+  float sum_next = 0.0F;
+  const auto fetch = [&](int g) {
+    x_next =
+        x_row < rows
+            ? x[std::size_t(x_row) * (cols / 16) + g * 2 * kChunks + x_chunk]
+            : make_uint4(0, 0, 0, 0);
+    if (tid < w.tall) {
+      const float scale = Half(w.scale[g * w.tall + tid]);
+      scale_next = make_float2(scale, scale * Half(w.offset[g * w.tall + tid]));
+    }
+    if (tid < rows)
+      sum_next = x_sums[std::size_t(tid) * groups + g];
+  };
+  const auto commit = [&](int g) {
+    s_x[g % 2][x_row][bank(x_row, x_chunk)] = x_next;
+    if (tid < static_cast<int>(kRowGroup))
+      s_scale[g % 2][tid] = scale_next;
+    if (tid < kTile)
+      s_sum[g % 2][tid] = sum_next;
+  };
+  uint4 next[kChunks];
+  const auto fetch_codes = [&](int g) {
 #pragma unroll
-    for (std::uint32_t i = 0; i < 2; ++i) {
-      const std::uint32_t even = word[i] & 0x0F0F0F0FU;
-      const std::uint32_t odd = (word[i] >> 4) & 0x0F0F0F0FU;
-      const std::uint32_t at = ((g + i) * kLanes + lane) * 2;
+    for (int c = 0; c < kChunks; ++c)
+      next[c] = codes[std::size_t(g) * w.tall * kChunks + c];
+  };
+
+  float total[8] = {};
+  fetch(0);
+  fetch_codes(0);
+  commit(0);
+  if (groups > 1)
+    fetch(1);
+  for (int g = 0; g < groups; ++g) {
+    uint4 now[kChunks];
 #pragma unroll
-      for (std::uint32_t t = 0; t < kRows; ++t) {
-        int sum = __builtin_amdgcn_sudot4(true, x[t * x_stride + at], false,
-                                          even, 0, false);
-        sum = __builtin_amdgcn_sudot4(true, x[t * x_stride + at + 1], false,
-                                      odd, sum, false);
-        total[t] = fmaf(static_cast<float>(sum), scale[i], total[t]);
+    for (int c = 0; c < kChunks; ++c)
+      now[c] = next[c];
+    if (g + 1 < groups)
+      fetch_codes(g + 1);
+    __syncthreads();
+    if (g + 1 < groups)
+      commit(g + 1);
+    if (g + 2 < groups)
+      fetch(g + 2);
+    // Keeps the loads above the products, which then hide their latency.
+    __builtin_amdgcn_sched_barrier(0);
+    // At most 256 * 15 * 127, far inside 32 bits.
+    v8i sum{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+      // The even and odd nibbles of four words, in the byte order of the
+      // activation codes.
+      constexpr std::uint32_t kLow = 0x0F0F0F0FU;
+      const uint4 word = live ? now[c] : make_uint4(0, 0, 0, 0);
+      const v4i a[2] = {{int(word.x & kLow), int((word.x >> 4) & kLow),
+                         int(word.y & kLow), int((word.y >> 4) & kLow)},
+                        {int(word.z & kLow), int((word.z >> 4) & kLow),
+                         int(word.w & kLow), int((word.w >> 4) & kLow)}};
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint4 q = s_x[g % 2][sub][bank(sub, 2 * c + h)];
+        sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+            false, a[h], true, v4i{int(q.x), int(q.y), int(q.z), int(q.w)}, sum,
+            false);
       }
     }
-  }
-  // The fractional offsets: lane l takes groups l, l + 32, ...
-  for (std::uint32_t g = lane; g < groups; g += kLanes) {
-    const float shift = Half(scales[g]) * Half(offsets[g]);
+    const float x_sum = s_sum[g % 2][sub];
 #pragma unroll
-    for (std::uint32_t t = 0; t < kRows; ++t)
-      total[t] = fmaf(x_sums[t * groups + g], shift, total[t]);
+    for (int i = 0; i < 8; ++i) {
+      const float2 s = s_scale[g % 2][tile + 2 * i + half];
+      total[i] =
+          fmaf(static_cast<float>(sum[i]), s.x, fmaf(x_sum, s.y, total[i]));
+    }
   }
+  if (sub >= rows)
+    return;
+  const float x_scale = x_scales[sub];
 #pragma unroll
-  for (std::uint32_t t = 0; t < kRows; ++t) {
-    float sum = total[t];
-    for (std::uint32_t step = kLanes / 2; step > 0; step /= 2)
-      sum += __shfl_xor(sum, step, kLanes);
-    if (lane == 0)
-      y[std::size_t{t} * m + row] = sum * x_scales[t];
+  for (int i = 0; i < 8; ++i) {
+    const int row = w.first + tile + 2 * i + half;
+    if (row < w.rows)
+      w.y[std::size_t(sub) * w.rows + row] = total[i] * x_scale;
   }
-}
-
-template<std::uint32_t kRows>
-void Launch(const DeviceMatrix& w, const DeviceActivations& x, float* y,
-            hipStream_t stream) {
-  constexpr std::uint32_t kBlockRows = kThreads / kLanes;
-  GemvKernel<kRows>
-      <<<(w.rows + kBlockRows - 1) / kBlockRows, kThreads, 0, stream>>>(
-          w.codes, w.scale, w.offset, x.codes, x.sums, x.scale, y, w.rows,
-          w.cols);
-  CheckLaunch("PackedGemv");
 }
 
 }  // namespace
@@ -112,16 +160,30 @@ void QuantizeActivationRows(const float* x, const DeviceActivations& out,
   CheckLaunch("QuantizeActivationRows");
 }
 
-bool LaunchPackedGemv(const DeviceMatrix& w, const DeviceActivations& x,
-                      float* y, std::uint32_t rows, hipStream_t stream) {
-  if (rows == 0 || rows > kMaxGemvRows || w.rows == 0 || w.cols == 0 ||
-      w.cols % (2 * kGroup) != 0)
+void GroupRows(const std::uint8_t* from, std::uint8_t* to, std::size_t rows,
+               std::size_t units, std::size_t unit_bytes) {
+  for (std::size_t first = 0; first < rows; first += kRowGroup) {
+    const std::size_t tall = std::min<std::size_t>(kRowGroup, rows - first);
+    for (std::size_t unit = 0; unit < units; ++unit) {
+      for (std::size_t row = 0; row < tall; ++row, to += unit_bytes)
+        std::memcpy(to, from + ((first + row) * units + unit) * unit_bytes,
+                    unit_bytes);
+    }
+  }
+}
+
+bool LaunchPackedGemv(std::span<const Projection> projections,
+                      const DeviceActivations& x, std::uint32_t rows,
+                      hipStream_t stream) {
+  Parts parts;
+  std::uint32_t groups = 0;
+  if (rows == 0 || rows > kMaxGemvRows ||
+      !Collect(projections, &parts, &groups))
     return false;
-  const auto launch = [&]<std::size_t... kWidth>(
-                          std::index_sequence<kWidth...>) {
-    ((rows == kWidth + 1 ? Launch<kWidth + 1>(w, x, y, stream) : void()), ...);
-  };
-  launch(std::make_index_sequence<kMaxGemvRows>{});
+  GemvKernel<<<groups, kThreads, 0, stream>>>(
+      parts, reinterpret_cast<const uint4*>(x.codes), x.sums, x.scale,
+      static_cast<int>(projections[0].w.cols), static_cast<int>(rows));
+  CheckLaunch("PackedGemv");
   return true;
 }
 

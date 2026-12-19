@@ -11,7 +11,7 @@ namespace {
 
 void Place(const ModelWeights& weights, Arena& arena, DeviceModel* out) {
   const Config& c = weights.config;
-  out->embedding = arena.Add(weights.embedding);
+  out->embedding = arena.AddTable(weights.embedding);
   out->lm_head = arena.Add(weights.lm_head);
   out->output_norm = arena.Add(weights.output_norm);
   out->layers.clear();

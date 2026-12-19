@@ -11,7 +11,7 @@ using v4i = int __attribute__((ext_vector_type(4)));
 using v8i = int __attribute__((ext_vector_type(8)));
 
 constexpr int kBlock = static_cast<int>(kThreads);
-constexpr int kRows = 128;    // weight rows of a block
+constexpr int kRows = static_cast<int>(kRowGroup);  // weight rows of a block
 constexpr int kTokens = 128;  // activation rows of a block
 constexpr int kStage = 128;   // columns staged at a time, half a scale group
 constexpr int kRowTiles = 2;  // 16-row tiles of a wave; four waves of rows
@@ -21,14 +21,13 @@ constexpr int kActChunks = kStage / 16;
 constexpr int kCodePer = kRows * kCodeChunks / kBlock;  // per thread
 constexpr int kActPer = kTokens * kActChunks / kBlock;
 
-/// Block (row block, token tile) computes rows [row0, +128) of the weights
-/// for tokens [token0, +128). Each wave holds 32 rows by 64 tokens.
-__launch_bounds__(kBlock) __global__ void GemmKernel(
-    const uint4* __restrict__ codes, const std::uint16_t* __restrict__ scales,
-    const std::uint16_t* __restrict__ offsets, const uint4* __restrict__ x,
-    const float* __restrict__ x_sums, const float* __restrict__ x_scales,
-    float* __restrict__ y, int m, int cols, int batch, int row_blocks,
-    int tok_blocks, int sweep) {
+/// Block (row group, token tile) computes that group of weight rows for tokens
+/// [token0, +128). Each wave holds 32 rows by 64 tokens.
+__launch_bounds__(kBlock) __global__
+    void GemmKernel(Parts parts, const uint4* __restrict__ x,
+                    const float* __restrict__ x_sums,
+                    const float* __restrict__ x_scales, int cols, int batch,
+                    int row_blocks, int tok_blocks, int sweep) {
   __shared__ uint4 s_codes[kRows][kCodeChunks];
   __shared__ uint4 s_acts[kTokens][kActChunks];
   __shared__ float2 s_scale[kRows];  // scale, scale * offset
@@ -41,7 +40,7 @@ __launch_bounds__(kBlock) __global__ void GemmKernel(
   const int strip = index / (row_blocks * sweep);
   const int within = index - strip * row_blocks * sweep;
   const int width = min(sweep, tok_blocks - strip * sweep);
-  const int row0 = within / width * kRows;
+  const PartRows w = FindRows(parts, within / width, cols);
   const int token0 = (strip * sweep + within % width) * kTokens;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -62,9 +61,9 @@ __launch_bounds__(kBlock) __global__ void GemmKernel(
 #pragma unroll
     for (int p = 0; p < kCodePer; ++p) {
       const int i = p * kBlock + tid;
-      const int row = min(row0 + i / kCodeChunks, m - 1);
-      code[p] = codes[std::size_t(row) * (cols / 32) + stage * kCodeChunks +
-                      i % kCodeChunks];
+      const int row = min(i / kCodeChunks, w.tall - 1);
+      code[p] = w.codes[(std::size_t(stage / 2) * w.tall + row) * 8 +
+                        stage % 2 * kCodeChunks + i % kCodeChunks];
     }
 #pragma unroll
     for (int p = 0; p < kActPer; ++p) {
@@ -78,10 +77,9 @@ __launch_bounds__(kBlock) __global__ void GemmKernel(
       const int g = stage / 2;
       if (tid < kRows) {
         scale = make_float2(0.0F, 0.0F);
-        if (row0 + tid < m) {
-          const std::size_t at = std::size_t(row0 + tid) * groups + g;
-          scale.x = Half(scales[at]);
-          scale.y = scale.x * Half(offsets[at]);
+        if (tid < w.tall) {
+          scale.x = Half(w.scale[g * w.tall + tid]);
+          scale.y = scale.x * Half(w.offset[g * w.tall + tid]);
         }
       }
       if (tid < kTokens) {
@@ -142,12 +140,12 @@ __launch_bounds__(kBlock) __global__ void GemmKernel(
 #pragma unroll
       for (int i = 0; i < kRowTiles; ++i) {
         const int row = wave_row + i * 16 + sub;
-        const uint4 w = s_codes[row][code_at(row, c)];
+        const uint4 word = s_codes[row][code_at(row, c)];
         constexpr std::uint32_t kLow = 0x0F0F0F0FU;
-        a[i][0] = v4i{int(w.x & kLow), int((w.x >> 4) & kLow), int(w.y & kLow),
-                      int((w.y >> 4) & kLow)};
-        a[i][1] = v4i{int(w.z & kLow), int((w.z >> 4) & kLow), int(w.w & kLow),
-                      int((w.w >> 4) & kLow)};
+        a[i][0] = v4i{int(word.x & kLow), int((word.x >> 4) & kLow),
+                      int(word.y & kLow), int((word.y >> 4) & kLow)};
+        a[i][1] = v4i{int(word.z & kLow), int((word.z >> 4) & kLow),
+                      int(word.w & kLow), int((word.w >> 4) & kLow)};
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
@@ -207,11 +205,11 @@ __launch_bounds__(kBlock) __global__ void GemmKernel(
             out[sub][i * 16 + 2 * l + half] = total[i][j][l] * x_scale;
         }
         __builtin_amdgcn_wave_barrier();
-        const int row = row0 + wave_row + lane;
+        const int row = w.first + wave_row + lane;
 #pragma unroll
         for (int t = 0; t < 16; ++t) {
-          if (row < m && token + t < batch)
-            y[std::size_t(token + t) * m + row] = out[t][lane];
+          if (row < w.rows && token + t < batch)
+            w.y[std::size_t(token + t) * w.rows + row] = out[t][lane];
         }
         __builtin_amdgcn_wave_barrier();
       }
@@ -222,29 +220,30 @@ __launch_bounds__(kBlock) __global__ void GemmKernel(
 
 }  // namespace
 
-bool LaunchPackedGemm(const DeviceMatrix& w, const DeviceActivations& x,
-                      float* y, std::uint32_t rows, hipStream_t stream,
-                      std::uint32_t sweep) {
-  if (rows == 0 || sweep == 0 || w.rows == 0 || w.cols == 0 ||
-      w.cols % 256 != 0)
+bool LaunchPackedGemm(std::span<const Projection> projections,
+                      const DeviceActivations& x, std::uint32_t rows,
+                      hipStream_t stream, std::uint32_t sweep) {
+  Parts parts;
+  std::uint32_t row_blocks = 0;
+  if (rows == 0 || sweep == 0 || !Collect(projections, &parts, &row_blocks))
     return false;
-  const std::uint32_t row_blocks = (w.rows + kRows - 1) / kRows;
   const std::uint32_t tok_blocks = (rows + kTokens - 1) / kTokens;
   GemmKernel<<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
-      reinterpret_cast<const uint4*>(w.codes), w.scale, w.offset,
-      reinterpret_cast<const uint4*>(x.codes), x.sums, x.scale, y,
-      static_cast<int>(w.rows), static_cast<int>(w.cols),
-      static_cast<int>(rows), static_cast<int>(row_blocks),
-      static_cast<int>(tok_blocks),
+      parts, reinterpret_cast<const uint4*>(x.codes), x.sums, x.scale,
+      static_cast<int>(projections[0].w.cols), static_cast<int>(rows),
+      static_cast<int>(row_blocks), static_cast<int>(tok_blocks),
       static_cast<int>(std::min(sweep, tok_blocks)));
   CheckLaunch("PackedGemm");
   return true;
 }
 
-void Project(const DeviceMatrix& w, const DeviceActivations& x, float* y,
-             std::uint32_t rows, hipStream_t stream) {
-  if (!(rows <= kMaxGemvRows ? LaunchPackedGemv(w, x, y, rows, stream)
-                             : LaunchPackedGemm(w, x, y, rows, stream)))
+void Project(std::initializer_list<Projection> projections,
+             const DeviceActivations& x, std::uint32_t rows,
+             hipStream_t stream) {
+  const std::span<const Projection> all(projections.begin(),
+                                        projections.size());
+  if (!(rows <= kMaxGemvRows ? LaunchPackedGemv(all, x, rows, stream)
+                             : LaunchPackedGemm(all, x, rows, stream)))
     throw std::logic_error("muse_glimmer: unsupported projection");
 }
 

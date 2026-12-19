@@ -3,12 +3,14 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hip/layers.hpp"
@@ -24,18 +26,22 @@ public:
   const void* Add(const void* source, std::size_t bytes) {
     std::uint8_t* at = base_ == nullptr ? nullptr : base_ + size_;
     size_ += (bytes + 255) / 256 * 256;
-    if (at != nullptr) {
-      const hipError_t status =
-          hipMemcpy(at, source, bytes, hipMemcpyHostToDevice);
-      if (status != hipSuccess)
-        throw std::runtime_error(std::string("weight upload: ") +
-                                 hipGetErrorString(status));
-    }
+    if (at != nullptr)
+      Check(hipMemcpy(at, source, bytes, hipMemcpyHostToDevice));
     return at;
   }
   DeviceMatrix Add(const PackedMatrix& m) {
-    const std::size_t halves = std::size_t{m.rows} * (m.cols / kGroupSize);
     DeviceMatrix out{.rows = m.rows, .cols = m.cols};
+    out.codes = static_cast<const std::uint32_t*>(
+        AddGrouped(m.codes, m, kGroupSize / 2));
+    out.scale = static_cast<const std::uint16_t*>(AddGrouped(m.scale, m, 2));
+    out.offset = static_cast<const std::uint16_t*>(AddGrouped(m.offset, m, 2));
+    return out;
+  }
+  /// In the file's order, for looking rows up.
+  DeviceTable AddTable(const PackedMatrix& m) {
+    const std::size_t halves = std::size_t{m.rows} * (m.cols / kGroupSize);
+    DeviceTable out{.rows = m.rows, .cols = m.cols};
     out.codes = static_cast<const std::uint32_t*>(
         Add(m.codes, std::size_t{m.rows} * m.cols / 2));
     out.scale = static_cast<const std::uint16_t*>(Add(m.scale, halves * 2));
@@ -58,6 +64,44 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
 
 private:
+  /// GroupRows of `unit` bytes per 256 columns, a stage at a time.
+  const void* AddGrouped(const std::uint8_t* source, const PackedMatrix& m,
+                         std::size_t unit) {
+    const std::size_t units = m.cols / kGroupSize;
+    const std::size_t row = units * unit;
+    std::uint8_t* const at = base_ == nullptr ? nullptr : base_ + size_;
+    size_ += (m.rows * row + 255) / 256 * 256;
+    if (at == nullptr)
+      return at;
+    constexpr std::size_t kThreads = 16;
+    const std::size_t share =
+        std::max<std::size_t>(1, kStageBytes / kThreads / (row * kRowGroup)) *
+        kRowGroup;
+    for (std::size_t first = 0; first < m.rows; first += share * kThreads) {
+      const std::size_t rows = std::min(share * kThreads, m.rows - first);
+      stage_.resize(std::max(stage_.size(), rows * row));
+      {
+        std::vector<std::jthread> workers;
+        for (std::size_t r = 0; r < rows; r += share) {
+          workers.emplace_back([=, this] {
+            GroupRows(source + (first + r) * row, stage_.data() + r * row,
+                      std::min(share, rows - r), units, unit);
+          });
+        }
+      }
+      Check(hipMemcpy(at + first * row, stage_.data(), rows * row,
+                      hipMemcpyHostToDevice));
+    }
+    return at;
+  }
+  static void Check(hipError_t status) {
+    if (status != hipSuccess)
+      throw std::runtime_error(std::string("weight upload: ") +
+                               hipGetErrorString(status));
+  }
+
+  static constexpr std::size_t kStageBytes = std::size_t{64} << 20;
+  std::vector<std::uint8_t> stage_;
   std::uint8_t* base_;
   std::size_t size_{0};
 };

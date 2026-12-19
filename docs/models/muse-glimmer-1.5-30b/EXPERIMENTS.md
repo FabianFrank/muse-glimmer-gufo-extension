@@ -12,6 +12,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E5 | Image positions looked up with swapped axes | against transformers 5.3e-1 → 7.4e-5 | retained |
 | E6 | Binary16 vision encoder | 3.2e-2 from FP32, where bfloat16 is 1.8e-1 | retained |
 | E7 | Text model against transformers on 8,192-token texts | as close as transformers is to itself; the trained rounding costs 0.027 nats on code | analysis |
+| E8 | Matrix cores and a grouped weight layout for 1 to 16 rows | 16 rows 139 → 70 ms, a draft 27.3 → 19.9 ms | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -135,3 +136,47 @@ products are what makes prefill and decode fast.
 **torch.** The fused attention of torch 2.14.1 returns garbage on `gfx1151`, and
 non-finite values from the second layer on. The tool uses transformers' plain
 attention, which agrees with the CPU to 1.4e-6.
+
+## E8: one matrix-core product for 1 to 16 rows
+
+A trace of 16-row forwards showed 96% of the time in the projections, and 16
+rows took twice as long as 4. The weights were read once either way; what grew
+was loading the activation words again for every row.
+
+`PackedGemv` now computes 16 weight rows by 16 activation rows per integer
+matrix-core operation, with the activations in shared memory. Group sums are
+still exact integers and are added in one order, so a row keeps the same bits at
+every width (0 of 522 positions differ at widths 1, 2, 5, 13 and 16, with and
+without the drafter).
+
+That alone was slower at one row, because a block read 128 separate rows. So the
+upload now stores columns 0 to 255 of 128 rows together, then the next 256
+columns of the same rows. The files are read as released; only the order in GPU
+memory changes. Matrices that share an input (Q, K, V and gate; the two
+feed-forward inputs) go out in one launch.
+
+Products of the whole model, milliseconds per pass:
+
+| Rows | Before | Matrix cores, file order | Matrix cores, grouped |
+| ---: | ---: | ---: | ---: |
+| 1 | 63.6 | 72.5 | 62.2 |
+| 4 | 64.4 | 72.8 | 62.5 |
+| 8 | 69.8 | 74.0 | 62.7 |
+| 16 | 122.5 | 74.5 | 63.4 |
+
+Forwards and drafts, `muse_glimmer_draft_probe MODEL DRAFT bench`, in the order
+before, after, after, before:
+
+| | Before | After |
+| --- | ---: | ---: |
+| 1 row, depth 2,048 | 68.3 ms | 66.9 ms |
+| 8 rows | 76.3 to 78.3 ms | 68.4 ms |
+| 16 rows | 139.1 to 144.4 ms | 70.3 ms |
+| 16 rows, depth 34,816 | 147.7 to 153.8 ms | 78.9 ms |
+| Draft, 1 block | 27.3 to 28.3 ms | 19.9 ms |
+| Prefill, depth 2,048 | 711 to 718 tok/s | 722 tok/s |
+| Prefill, depth 34,816 | 560 to 585 tok/s | 562 to 564 tok/s |
+
+Rejected on the way: reading each row's codes once and exchanging them between
+the halves of a wave (no change), blocks of 64 and 32 weight rows (no gain, and
+8% slower), and keeping two or three groups of weights in flight (no gain).

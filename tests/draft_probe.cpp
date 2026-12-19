@@ -4,6 +4,9 @@
 //   activations, and the GPU.
 // draft_probe MODEL_DIR DRAFT_DIR bench
 //   Times the target's forwards, with the drafter's context, and the blocks.
+// draft_probe MODEL_DIR DRAFT_DIR trace DEPTH
+//   For a kernel trace: after the context, two prompt passes, then 16 forwards
+//   of one token, of 8 and of 16, and 16 drafts, with pauses between them.
 // draft_probe MODEL_DIR DRAFT_DIR exact PROMPT...
 //   Whether forwards of several tokens give the bits of one token at a time.
 #include <algorithm>
@@ -18,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -170,6 +174,48 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
   }
 }
 
+void Trace(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
+           std::uint32_t depth) {
+  constexpr std::uint32_t kPass = 2048;
+  const std::uint32_t context = depth + 2 * kPass;
+  rocm::Executor prefill(model, kPass, 1, context, &draft);
+  rocm::Executor decode(model, 16, 16, context, &draft);
+  rocm::Drafter drafter(model, draft, 1);
+  std::string error;
+  const auto cache = prefill.CreateCache(context, &error);
+  if (!cache)
+    throw std::runtime_error(error);
+  std::vector<std::int32_t> tokens(kPass);
+  for (std::size_t i = 0; i < tokens.size(); ++i)
+    tokens[i] = static_cast<std::int32_t>(1000 + i * 7919 % 100000);
+  const auto pass = [&](std::uint32_t at) {
+    prefill.Forward(*cache, tokens, at, 1);
+    prefill.Synchronize();
+  };
+  const auto phase = [](const char* name, int repeats, const auto& run) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto start = Clock::now();
+    for (int i = 0; i < repeats; ++i)
+      run();
+    std::printf("%-8s %.1f ms each\n", name,
+                std::chrono::duration<double, std::milli>(Clock::now() - start)
+                        .count() /
+                    repeats);
+  };
+  for (std::uint32_t at = 0; at < depth; at += kPass)
+    pass(at);
+  phase("prefill", 2, [&] { pass(depth); });
+  const std::uint32_t end = depth + kPass;
+  for (const std::uint32_t rows : {1U, 8U, 16U}) {
+    phase(("rows " + std::to_string(rows)).c_str(), 16, [&] {
+      decode.Forward(*cache, std::span(tokens).first(rows), end, rows);
+      (void)decode.ReadArgmax();
+    });
+  }
+  const rocm::Drafter::Request request{cache.get(), end, 1000};
+  phase("draft", 16, [&] { drafter.Draft(std::span(&request, 1)); });
+}
+
 void Exact(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
            const Text& text) {
   const auto prompt = static_cast<std::uint32_t>(text.prompt);
@@ -272,13 +318,14 @@ std::vector<std::int32_t> Chain(std::span<const std::int32_t> candidates,
 
 int main(int argc, char** argv) {
   const std::string_view mode = argc > 3 ? argv[3] : "";
-  if (mode != "bench" && (mode != "exact" || argc < 5) &&
-      (mode != "reference" || argc < 6)) {
+  if (mode != "bench" && (mode != "trace" || argc != 5) &&
+      (mode != "exact" || argc < 5) && (mode != "reference" || argc < 6)) {
     std::fprintf(stderr,
                  "usage: %s MODEL_DIR DRAFT_DIR reference POSITIONS PROMPT...\n"
                  "       %s MODEL_DIR DRAFT_DIR bench\n"
+                 "       %s MODEL_DIR DRAFT_DIR trace DEPTH\n"
                  "       %s MODEL_DIR DRAFT_DIR exact PROMPT...\n",
-                 argv[0], argv[0], argv[0]);
+                 argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
   try {
@@ -297,6 +344,10 @@ int main(int argc, char** argv) {
       throw std::runtime_error(error);
     if (mode == "bench") {
       Bench(*model, *device_draft);
+      return 0;
+    }
+    if (mode == "trace") {
+      Trace(*model, *device_draft, std::strtoul(argv[4], nullptr, 10));
       return 0;
     }
     if (mode == "exact") {

@@ -4,25 +4,28 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <initializer_list>
+#include <span>
 
 #include "hip/packed_gemv.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 
-/// y [rows][w.rows] = x W^T for prefill batches, on the integer matrix cores.
-/// The same exact products as LaunchPackedGemv, added in another order, so
-/// the two differ in the last bits. `sweep` is the number of 128-token tiles
+/// y = x W^T for prefill batches and matrices of equal width. The same exact
+/// products as LaunchPackedGemv, added in another order, so the two differ in
+/// the last bits. `sweep` is the number of 128-token tiles
 /// a block of weight rows serves before the next block; it does not change
 /// the result. Returns false without launching for unsupported shapes.
-[[nodiscard]] bool LaunchPackedGemm(const DeviceMatrix& w,
-                                    const DeviceActivations& x, float* y,
+[[nodiscard]] bool LaunchPackedGemm(std::span<const Projection> projections,
+                                    const DeviceActivations& x,
                                     std::uint32_t rows, hipStream_t stream,
                                     std::uint32_t sweep = 2);
 
-/// y [rows][w.rows] = x W^T with the kernel for the number of rows. Throws
-/// for unsupported shapes.
-void Project(const DeviceMatrix& w, const DeviceActivations& x, float* y,
-             std::uint32_t rows, hipStream_t stream);
+/// y = x W^T for matrices of equal width, with the kernel for the number of
+/// rows. Throws for unsupported shapes.
+void Project(std::initializer_list<Projection> projections,
+             const DeviceActivations& x, std::uint32_t rows,
+             hipStream_t stream);
 
 }  // namespace gufo::models::muse_glimmer::rocm
 

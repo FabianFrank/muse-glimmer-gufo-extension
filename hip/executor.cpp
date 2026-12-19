@@ -168,10 +168,8 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
   // act_ holds the normalized attention input.
-  Project(w.q, act_, q_, rows, stream_);
-  Project(w.k, act_, k_, rows, stream_);
-  Project(w.v, act_, v_, rows, stream_);
-  Project(w.attn_gate, act_, attn_gate_, rows, stream_);
+  Project({{w.q, q_}, {w.k, k_}, {w.v, v_}, {w.attn_gate, attn_gate_}}, act_,
+          rows, stream_);
   std::size_t row = 0;
   for (const Run& run : runs) {
     const KvView& view = run.cache->layers[index];
@@ -206,7 +204,7 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
     row += run.rows;
   }
   QuantizeActivationRows(attn_, act_, rows, c.QDim(), stream_);
-  Project(w.o, act_, hidden_, rows, stream_);
+  Project({{w.o, hidden_}}, act_, rows, stream_);
   AddNormArgs norm{.x = x_,
                    .add = hidden_,
                    .add_gain = w.post_attn_norm,
@@ -217,10 +215,9 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                    .rows = rows,
                    .cols = c.hidden_size};
   AddNormQuantize(norm, stream_);
-  Project(w.ffn_gate, act_, gate_, rows, stream_);
-  Project(w.ffn_up, act_, up_, rows, stream_);
+  Project({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, act_, rows, stream_);
   SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
-  Project(w.ffn_down, act_, hidden_, rows, stream_);
+  Project({{w.ffn_down, hidden_}}, act_, rows, stream_);
   norm.add_gain = w.post_ffn_norm;
   norm.gain = index + 1 < c.num_layers ? model_.layers[index + 1].attn_norm
                                        : model_.output_norm;
@@ -235,7 +232,7 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
     return;
   const auto part = static_cast<std::size_t>(tap - c.target_layers.begin());
   QuantizeActivationRows(x_, draft_act_, rows, c.hidden_size, stream_);
-  Project(draft_->fuse[part], draft_act_, part == 0 ? fused_ : fused_part_,
+  Project({{draft_->fuse[part], part == 0 ? fused_ : fused_part_}}, draft_act_,
           rows, stream_);
   if (part != 0)
     AddRows(fused_, fused_part_, std::size_t{rows} * c.hidden_size, stream_);
@@ -255,8 +252,7 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
   float* const values = fused_part_;
   for (std::size_t i = 0; i < draft_->layers.size(); ++i) {
     const DraftLayer& w = draft_->layers[i];
-    Project(w.k, draft_act_, keys, rows, stream_);
-    Project(w.v, draft_act_, values, rows, stream_);
+    Project({{w.k, keys}, {w.v, values}}, draft_act_, rows, stream_);
     std::size_t row = 0;
     for (const Run& run : runs) {
       PrepareAttention({.q = nullptr,
@@ -367,11 +363,11 @@ void Executor::Logits(std::uint32_t first_row, std::uint32_t rows) {
     return;
   const std::size_t skip = first_row;
   // act_ holds the normalized output rows.
-  Project(model_.lm_head,
+  Project({{model_.lm_head, logits_}},
           {.codes = act_.codes + skip * (c.hidden_size / 4),
            .sums = act_.sums + skip * (c.hidden_size / kGroupSize),
            .scale = act_.scale + skip},
-          logits_, rows, stream_);
+          rows, stream_);
   CapLogits(logits_, std::size_t{rows} * c.vocab_size, c.output_multiplier,
             c.final_logit_softcap, stream_);
 }

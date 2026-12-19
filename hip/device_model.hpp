@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "hip/layers.hpp"
 #include "hip/packed_gemv.hpp"
 #include "weights.hpp"
 
@@ -22,7 +23,7 @@ struct DeviceLayer {
   const double* turns{nullptr};
 };
 
-/// The language model in device memory, in the files' encoding.
+/// The language model in device memory, with the files' values.
 class DeviceModel {
 public:
   ~DeviceModel();
@@ -35,7 +36,8 @@ public:
       const ModelWeights& weights, std::string* error);
 
   Config config;
-  DeviceMatrix embedding, lm_head;
+  DeviceTable embedding;
+  DeviceMatrix lm_head;
   const float* output_norm{nullptr};
   std::vector<DeviceLayer> layers;
   std::size_t bytes{0};

@@ -301,7 +301,7 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
 
 }  // namespace
 
-void EmbedTokens(const DeviceMatrix& embedding, const std::int32_t* tokens,
+void EmbedTokens(const DeviceTable& embedding, const std::int32_t* tokens,
                  float* x, std::uint32_t rows, float eps, hipStream_t stream,
                  bool normalize) {
   if (embedding.cols > kMaxNormColumns)

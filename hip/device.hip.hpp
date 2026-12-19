@@ -7,8 +7,11 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
+
+#include "hip/packed_gemv.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 
@@ -102,6 +105,70 @@ __device__ __forceinline__ void StoreActivationGroup(const float (&values)[8],
     sum += __shfl_xor(sum, step, 32);
   if (lane == 0)
     sums[g] = static_cast<float>(sum);
+}
+
+/// The matrices of one launch. Their groups of kRowGroup rows are numbered
+/// through, in order.
+struct Parts {
+  struct Part {
+    const uint4* codes;
+    const std::uint16_t* scale;
+    const std::uint16_t* offset;
+    float* y;
+    int rows;
+  };
+  Part at[kMaxProjections];
+};
+/// One group of rows of one matrix.
+struct PartRows {
+  const uint4* codes;           ///< [cols / 256][tall][8]
+  const std::uint16_t* scale;   ///< [cols / 256][tall]
+  const std::uint16_t* offset;  ///< [cols / 256][tall]
+  float* y;                     ///< of the matrix
+  int rows;                     ///< of the matrix
+  int first;                    ///< the group's first row
+  int tall;                     ///< its rows
+};
+__device__ __forceinline__ PartRows FindRows(const Parts& parts, int group,
+                                             int cols) {
+  constexpr int kTall = static_cast<int>(kRowGroup);
+  int part = 0;
+  while (group >= (parts.at[part].rows + kTall - 1) / kTall) {
+    group -= (parts.at[part].rows + kTall - 1) / kTall;
+    ++part;
+  }
+  const Parts::Part& p = parts.at[part];
+  const int first = group * kTall;
+  const std::size_t skip = std::size_t(first) * (cols / 256);
+  return {.codes = p.codes + skip * 8,
+          .scale = p.scale + skip,
+          .offset = p.offset + skip,
+          .y = p.y,
+          .rows = p.rows,
+          .first = first,
+          .tall = min(kTall, p.rows - first)};
+}
+
+/// False for matrices one launch does not take.
+inline bool Collect(std::span<const Projection> projections, Parts* parts,
+                    std::uint32_t* groups) {
+  if (projections.empty() || projections.size() > kMaxProjections)
+    return false;
+  *parts = {};
+  *groups = 0;
+  for (std::size_t i = 0; i < projections.size(); ++i) {
+    const DeviceMatrix& w = projections[i].w;
+    if (w.rows == 0 || w.cols == 0 || w.cols % kGroup != 0 ||
+        w.cols != projections[0].w.cols)
+      return false;
+    parts->at[i] = {.codes = reinterpret_cast<const uint4*>(w.codes),
+                    .scale = w.scale,
+                    .offset = w.offset,
+                    .y = projections[i].y,
+                    .rows = static_cast<int>(w.rows)};
+    *groups += (w.rows + kRowGroup - 1) / kRowGroup;
+  }
+  return true;
 }
 
 }  // namespace gufo::models::muse_glimmer::rocm

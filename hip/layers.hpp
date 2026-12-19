@@ -16,9 +16,17 @@ namespace gufo::models::muse_glimmer::rocm {
 /// Widest row EmbedTokens and AddNormQuantize take.
 inline constexpr std::uint32_t kMaxNormColumns = 8192;
 
+/// A packed INT4 matrix in device memory in the file's order (PackedMatrix).
+struct DeviceTable {
+  std::uint32_t rows{0};
+  std::uint32_t cols{0};
+  const std::uint32_t* codes{nullptr};   ///< [rows][cols / 8]
+  const std::uint16_t* scale{nullptr};   ///< fp16 [rows][cols / 256]
+  const std::uint16_t* offset{nullptr};  ///< fp16 [rows][cols / 256]
+};
 /// x[r] = rms(embedding row of tokens[r]), or the row itself. `tokens` is
 /// device-accessible.
-void EmbedTokens(const DeviceMatrix& embedding, const std::int32_t* tokens,
+void EmbedTokens(const DeviceTable& embedding, const std::int32_t* tokens,
                  float* x, std::uint32_t rows, float eps, hipStream_t stream,
                  bool normalize = true);
 

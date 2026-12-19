@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -53,6 +54,17 @@ struct Activations {
   Buffer<float> sums, scale;
 };
 
+bool Gemv(const rocm::DeviceMatrix& w, const rocm::DeviceActivations& x,
+          float* y, std::uint32_t rows) {
+  const rocm::Projection one{w, y};
+  return rocm::LaunchPackedGemv(std::span(&one, 1), x, rows, nullptr);
+}
+bool Gemm(const rocm::DeviceMatrix& w, const rocm::DeviceActivations& x,
+          float* y, std::uint32_t rows) {
+  const rocm::Projection one{w, y};
+  return rocm::LaunchPackedGemm(std::span(&one, 1), x, rows, nullptr);
+}
+
 void TestShape(std::uint32_t m, std::uint32_t k) {
   constexpr std::uint32_t kRows = rocm::kMaxGemvRows;
   constexpr std::uint32_t kBatch = 131;  // one full and one partial tile
@@ -70,19 +82,28 @@ void TestShape(std::uint32_t m, std::uint32_t k) {
   for (auto& value : x)
     value = normal(random);
 
-  const Buffer<std::uint32_t> d_codes(codes);
-  const Buffer<std::uint16_t> d_scale(scale), d_offset(offset);
+  const auto grouped = [&]<class T>(const std::vector<T>& from,
+                                    std::size_t unit) {
+    std::vector<T> to(from.size());
+    rocm::GroupRows(reinterpret_cast<const std::uint8_t*>(from.data()),
+                    reinterpret_cast<std::uint8_t*>(to.data()), m, k / 256,
+                    unit);
+    return to;
+  };
+  const Buffer<std::uint32_t> d_codes(grouped(codes, 128));
+  const Buffer<std::uint16_t> d_scale(grouped(scale, 2));
+  const Buffer<std::uint16_t> d_offset(grouped(offset, 2));
   const Buffer<float> d_x(x);
   const rocm::DeviceMatrix w{m, k, d_codes.data, d_scale.data, d_offset.data};
   const Activations q(kBatch, k);
   rocm::QuantizeActivationRows(d_x.data, q.view(), kBatch, k, nullptr);
   const Buffer<float> d_y(std::size_t{kRows} * m);
-  CHECK(rocm::LaunchPackedGemv(w, q.view(), d_y.data, kRows, nullptr));
+  CHECK(Gemv(w, q.view(), d_y.data, kRows));
   const auto y = d_y.Read();
   // Guard values behind the batch catch stores of the padded tiles.
   const Buffer<float> d_wide(
       std::vector<float>(std::size_t{kBatch + 1} * m, 12345.0F));
-  CHECK(rocm::LaunchPackedGemm(w, q.view(), d_wide.data, kBatch, nullptr));
+  CHECK(Gemm(w, q.view(), d_wide.data, kBatch));
   const auto wide = d_wide.Read();
   for (std::uint32_t row = 0; row < m; ++row)
     CHECK(wide[std::size_t{kBatch} * m + row] == 12345.0F);
@@ -117,37 +138,62 @@ void TestShape(std::uint32_t m, std::uint32_t k) {
               worst, worst_wide);
   CHECK(worst < 1e-6 && worst_wide < 1e-6);
 
+  // Several matrices in one launch give what each gives alone.
+  const Buffer<float> d_twice(std::size_t{kBatch} * m);
+  const rocm::Projection both[] = {{w, d_twice.data}, {w, d_wide.data}};
+  CHECK(rocm::LaunchPackedGemm(both, q.view(), kBatch, nullptr));
+  auto again = d_twice.Read();
+  CHECK(std::memcmp(again.data(), wide.data(), again.size() * 4) == 0);
+  again = d_wide.Read();
+  CHECK(std::memcmp(again.data(), wide.data(), again.size() * 4) == 0);
+  CHECK(rocm::LaunchPackedGemv(both, q.view(), kRows, nullptr));
+  again = d_twice.Read();
+  CHECK(std::memcmp(again.data(), y.data(), y.size() * 4) == 0);
+  again = d_wide.Read();
+  CHECK(std::memcmp(again.data(), y.data(), y.size() * 4) == 0);
+
   // Every width gives a row the same bits.
   for (std::uint32_t rows = 1; rows < kRows; ++rows) {
     const Buffer<float> part(std::size_t{rows} * m);
-    CHECK(rocm::LaunchPackedGemv(w, q.view(), part.data, rows, nullptr));
+    CHECK(Gemv(w, q.view(), part.data, rows));
     const auto got = part.Read();
     CHECK(std::memcmp(got.data(), y.data(), got.size() * sizeof(float)) == 0);
   }
 }
 
-/// Every projection of the 30B text model once, on uninitialized copies.
+/// Every projection of the 30B text model once, launched as a forward does,
+/// on uninitialized copies.
 void Bench() {
-  struct Shape {
-    std::uint32_t m, k, count;
+  struct Launch {
+    std::uint32_t k;
+    std::vector<std::uint32_t> m;
+    std::uint32_t count;
   };
-  const std::vector<Shape> shapes{{19968, 6656, 104}, {6656, 19968, 52},
-                                  {4096, 6656, 104},  {6656, 4096, 52},
-                                  {256, 6656, 104},   {202048, 6656, 1}};
+  const std::vector<Launch> launches{{6656, {4096, 256, 256, 4096}, 52},
+                                     {4096, {6656}, 52},
+                                     {6656, {19968, 19968}, 52},
+                                     {19968, {6656}, 52},
+                                     {6656, {202048}, 1}};
   std::size_t bytes = 0;
-  for (const auto& s : shapes)
-    bytes += std::size_t{s.count} * s.m * (s.k / 2 + s.k / 64);
+  for (const auto& launch : launches) {
+    for (const std::uint32_t m : launch.m)
+      bytes += std::size_t{launch.count} * m * (launch.k / 2 + launch.k / 64);
+  }
   const Buffer<std::uint32_t> pool(bytes / 4);
   CHECK(hipMemset(pool.data, 0x35, bytes) == hipSuccess);
-  std::vector<rocm::DeviceMatrix> model;
+  std::vector<std::vector<rocm::DeviceMatrix>> model;
   std::size_t at = 0;
-  for (const auto& s : shapes) {
-    for (std::uint32_t i = 0; i < s.count; ++i) {
-      const std::size_t codes = std::size_t{s.m} * s.k / 8;
-      const std::size_t halves = std::size_t{s.m} * s.k / 256;
-      auto* scale = reinterpret_cast<std::uint16_t*>(pool.data + at + codes);
-      model.push_back({s.m, s.k, pool.data + at, scale, scale + halves});
-      at += codes + halves;
+  for (const auto& launch : launches) {
+    for (std::uint32_t i = 0; i < launch.count; ++i) {
+      model.emplace_back();
+      for (const std::uint32_t m : launch.m) {
+        const std::size_t codes = std::size_t{m} * launch.k / 8;
+        const std::size_t halves = std::size_t{m} * launch.k / 256;
+        auto* scale = reinterpret_cast<std::uint16_t*>(pool.data + at + codes);
+        model.back().push_back(
+            {m, launch.k, pool.data + at, scale, scale + halves});
+        at += codes + halves;
+      }
     }
   }
   CHECK(at * 4 == bytes);
@@ -159,9 +205,16 @@ void Bench() {
     for (int run = 0; run < 4; ++run) {
       CHECK(hipDeviceSynchronize() == hipSuccess);
       const auto start = std::chrono::steady_clock::now();
-      for (const auto& w : model) {
-        rocm::QuantizeActivationRows(x.data, q.view(), rows, w.cols, nullptr);
-        CHECK(rocm::LaunchPackedGemv(w, q.view(), y.data, rows, nullptr));
+      for (const auto& parts : model) {
+        rocm::QuantizeActivationRows(x.data, q.view(), rows, parts[0].cols,
+                                     nullptr);
+        std::vector<rocm::Projection> projections;
+        std::size_t out = 0;
+        for (const auto& w : parts) {
+          projections.push_back({w, y.data + out});
+          out += std::size_t{rows} * w.rows;
+        }
+        CHECK(rocm::LaunchPackedGemv(projections, q.view(), rows, nullptr));
       }
       CHECK(hipDeviceSynchronize() == hipSuccess);
       const std::chrono::duration<double> took =
@@ -212,8 +265,10 @@ void BenchPrefill() {
       const double took = time([&](std::uint32_t c) {
         const std::uint32_t* at = pool.data + (codes + halves) * c;
         const auto* scale = reinterpret_cast<const std::uint16_t*>(at + codes);
-        CHECK(rocm::LaunchPackedGemm({m, k, at, scale, scale + halves},
-                                     q.view(), y.data, kBatch, nullptr, sweep));
+        const rocm::DeviceMatrix w{m, k, at, scale, scale + halves};
+        const rocm::Projection one{w, y.data};
+        CHECK(rocm::LaunchPackedGemm(std::span(&one, 1), q.view(), kBatch,
+                                     nullptr, sweep));
       });
       std::printf("  %u: %.2f ms (%.1f TFLOP/s)", sweep, took * 1e3,
                   2.0 * m * k * kBatch / took / 1e12);
@@ -240,7 +295,6 @@ int main(int argc, char** argv) {
   TestShape(517, 6656);
   TestShape(300, 19968);
   TestShape(512, 4096);
-  CHECK(!rocm::LaunchPackedGemv({.rows = 8, .cols = 256}, {}, nullptr, 1,
-                                nullptr));
+  CHECK(!Gemv({.rows = 8, .cols = 100}, {}, nullptr, 1));
   return 0;
 }

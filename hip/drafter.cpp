@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "hip/packed_gemm.hpp"
 
@@ -80,15 +81,20 @@ Drafter::~Drafter() {
   (void)hipHostFree(host_);
 }
 
-void Drafter::ProjectBlocks(const DeviceMatrix& w, float* y,
+void Drafter::ProjectBlocks(std::initializer_list<Projection> projections,
                             std::uint32_t rows) {
+  const std::size_t cols = projections.begin()->w.cols;
   for (std::uint32_t row = 0; row < rows; row += kMaxGemvRows) {
     const std::size_t at = row;
-    Project(w,
-            {.codes = act_.codes + at * (w.cols / 4),
-             .sums = act_.sums + at * (w.cols / kGroupSize),
-             .scale = act_.scale + at},
-            y + at * w.rows, std::min(rows - row, kMaxGemvRows), stream_);
+    std::vector<Projection> part;
+    for (const Projection& p : projections)
+      part.push_back({p.w, p.y + at * p.w.rows});
+    if (!LaunchPackedGemv(part,
+                          {.codes = act_.codes + at * (cols / 4),
+                           .sums = act_.sums + at * (cols / kGroupSize),
+                           .scale = act_.scale + at},
+                          std::min(rows - row, kMaxGemvRows), stream_))
+      throw std::logic_error("muse_glimmer: unsupported projection");
   }
 }
 
@@ -120,7 +126,7 @@ void Drafter::Draft(std::span<const Request> requests) {
   };
   // y_ = the second side over the sublayer's output.
   const auto leave = [&](const DeviceMatrix& out, const DeviceConv& conv) {
-    ProjectBlocks(out, h_, rows);
+    ProjectBlocks({{out, h_}}, rows);
     Convolve(conv, 1, dynamic_, h_, y_, rows, hidden, stream_);
   };
   EmbedTokens(target_.embedding, tokens_, x_, rows, 0.0F, stream_, false);
@@ -129,9 +135,7 @@ void Drafter::Draft(std::span<const Request> requests) {
     const DraftLayer& w = draft_.layers[i];
     enter(add, w.attn_norm, w.attn_conv);
     add = y_;
-    ProjectBlocks(w.q, q_, rows);
-    ProjectBlocks(w.k, k_, rows);
-    ProjectBlocks(w.v, v_, rows);
+    ProjectBlocks({{w.q, q_}, {w.k, k_}, {w.v, v_}}, rows);
     for (std::uint32_t b = 0; b < blocks; ++b) {
       const std::size_t row = std::size_t{b} * kDraftBlock;
       const KvView& view = requests[b].cache->draft[i];
@@ -163,8 +167,7 @@ void Drafter::Draft(std::span<const Request> requests) {
     QuantizeActivationRows(q_, act_, rows, c.QDim(), stream_);
     leave(w.o, w.attn_conv);
     enter(add, w.ffn_norm, w.ffn_conv);
-    ProjectBlocks(w.ffn_gate, gate_, rows);
-    ProjectBlocks(w.ffn_up, up_, rows);
+    ProjectBlocks({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, rows);
     SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
     leave(w.ffn_down, w.ffn_conv);
   }
@@ -177,11 +180,11 @@ void Drafter::Draft(std::span<const Request> requests) {
     const std::size_t out = std::size_t{b} * kDrafts;
     MultiplyBrain(draft_.selector, c.rank, h_ + row * hidden,
                   condition_ + out * c.rank, kDrafts, hidden, stream_);
-    Project(target_.lm_head,
+    Project({{target_.lm_head, logits_ + out * c.vocab_size}},
             {.codes = act_.codes + row * (hidden / 4),
              .sums = act_.sums + row * (hidden / kGroupSize),
              .scale = act_.scale + row},
-            logits_ + out * c.vocab_size, kDrafts, stream_);
+            kDrafts, stream_);
   }
   TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_);
   ScoreCandidates({.logits = logits_,
