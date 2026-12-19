@@ -1,22 +1,22 @@
 # AGENTS.md
 
-A Gufo source extension that serves Muse Glimmer 1.5 30B from Meta's INT4
-safetensors on Strix Halo (`gfx1151`). Start with [docs/README.md](docs/README.md).
+This repository is a Gufo source extension: the Muse Glimmer 1.5 30B engine
+(provider `muse-glimmer`, architecture `muse_glimmer`), its kernels, tools and
+documentation. The production target is Linux x86-64 AMD Strix Halo
+(`gfx1151`). The model, its files, the code map and the correctness reference
+are in
+[docs/models/muse-glimmer-1.5-30b/MODEL.md](docs/models/muse-glimmer-1.5-30b/MODEL.md).
 
-## Decisions
+## Build
 
-- Read Meta's packed INT4 files as they are. Don't convert, repack or requantize
-  them.
-- Include only `<gufo/ext/...>` headers from Gufo, and change nothing in Gufo
-  itself. `flake.nix` pins the revision.
-- Drafting must not change the output. A token is always the one the request's
-  own sampler selects from the model's logits.
-- Up to 16 rows, a row's result must not depend on the batch, on the width or on
-  what unused memory holds, to the last bit. Drafting relies on it.
+```sh
+nix build                    # Gufo with this extension: ./result/bin/gufo
+nix flake update gufo        # after changing the Gufo revision in flake.nix
+```
 
-## Build and test
-
-Run in a Gufo checkout at the pinned revision, in its `nix develop` shell:
+The flake builds tracked files only; stage new files before `nix build`.
+Tests and development builds run from a Gufo checkout at the pinned revision, in
+its `nix develop` shell, with this repository as an extension directory:
 
 ```sh
 cmake --preset gpu-test -DGUFO_EXTENSION_DIRS=/path/to/muse-glimmer-gufo-extension
@@ -26,34 +26,61 @@ MUSE_GLIMMER_MODEL=/path/to/INT4 \
 ```
 
 Configure again after adding a file or a test. A new test goes in both
-`extension.cmake` and `extension.json`. Format with `clang-format` before
-committing, except `unicode_tables.cpp`.
+`extension.cmake` and `extension.json`. The tests use tiny random models;
+`MUSE_GLIMMER_MODEL` adds the tokenizer's, which needs the checkpoint's.
 
-The tests use tiny random models and take seconds. These need the real one:
+## Extension API
+
+Code includes Gufo only through `<gufo/ext/...>`. When the extension needs
+something the API lacks, change upstream Gufo first: one small PR with its
+`ext-api` change record, described on Gufo's own terms.
+
+## Model files
+
+Read Meta's packed INT4 safetensors as they are. Don't convert, repack or
+requantize them.
+
+## Correctness
+
+The CPU references (`reference.cpp`, `vision/reference.cpp`) define what is
+right: extend them first and test the kernels against them. The gates are in
+MODEL.md "Correctness reference"; report the numbers. Drafting never changes a
+reply. These need the released weights:
 
 | Change | Run |
 | --- | --- |
 | Kernels, executor, attention | `muse_glimmer_draft_probe MODEL DRAFT exact PROMPT...` |
 | Drafter | `muse_glimmer_draft_probe MODEL DRAFT reference 40 PROMPT...` |
+| Vision encoder | `tools/compare_vision.py --probe PROBE --model MODEL IMAGE` |
 | Sampling, drafting | `tools/check_serving.py ... drafting` |
 | Chat template, output stream, grammars | `tools/check_serving.py ... chat` |
-| Sessions, prompt cache | `tools/check_serving.py ... cache` |
-| Image encoder | `tools/compare_vision.py --probe PROBE --model MODEL IMAGE` |
 | Image prompts | `tools/check_serving.py ... images` |
+| Sessions, prompt cache | `tools/check_serving.py ... cache` |
 
-## Working rules
+Show that a new regression test fails without the fix. INT8 rounding hides most
+small errors, so compare values before they are rounded (E4).
 
-- The CPU reference (`reference.cpp`, `vision/reference.cpp`) defines what is right. Write it first and
-  test the kernels against it.
-- Show that a new regression test fails without the fix. INT8 rounding hides
-  most small errors, so compare values before they are rounded.
-- Find the cause of a difference before changing code. Isolate the suspect in a
-  few lines if needed, and record what you learn in
-  [docs/findings.md](docs/findings.md).
-- Measure speed with nothing else running. Record the date, the settings and the
-  command in [docs/measurements.md](docs/measurements.md). Don't state a number
-  you did not measure.
-- Keep one fact in one place and link to it. The README is for users, `docs/` for
-  those who change the code.
-- Stop only servers you started.
-- Ask before pushing, publishing or opening anything on GitHub.
+## Formatting
+
+`.clang-format` applies to new and changed C++ lines, except
+`unicode_tables.cpp`. Check the files you touched with `clang-format --dry-run`.
+
+## Measuring
+
+Same host rules as the other extensions: `tuned-adm active` is
+`accelerator-performance`, never pin GPU clocks, a fresh server per arm, ABBA
+order, nothing built during timing runs, identical replies before reading
+timings, and noisy results reported as inconclusive.
+
+## Documentation
+
+Model documentation lives in `docs/models/muse-glimmer-1.5-30b/`: `MODEL.md`,
+`EXPERIMENTS.md` (one `E<n>` section per experiment, kept or not),
+`BENCHMARKS.md`, `QUALITY.md` and `BACKLOG.md`, with raw results in
+`artifacts/<date>-<topic>/`. Committed artifacts contain no usernames, host names
+or private paths.
+
+## Development
+
+- Conventional Commits, scope `muse`.
+- Use `gh` for GitHub operations after checking `gh auth status`.

@@ -1,0 +1,12 @@
+ok   plain: one image
+ok   plain: second turn, 491 of 508 tokens reused
+ok   plain: another image of the same size
+ok   plain: two images
+ok   plain: beside another chat
+ok   drafted: one image
+ok   drafted: second turn, 491 of 508 tokens reused
+ok   drafted: another image of the same size
+ok   drafted: two images
+ok   drafted: beside another chat
+ok   the same reply with and without drafting
+rc=0

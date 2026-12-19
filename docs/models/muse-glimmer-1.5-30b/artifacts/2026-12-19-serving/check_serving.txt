@@ -1,0 +1,24 @@
+ok   reasoning, then an answer
+ok   no reasoning
+ok   second turn
+ok   two tool calls
+ok   answer from tool results
+ok   required tool call
+ok   JSON schema
+ok   reasoning budget
+ok   two at once
+ok   long prompt: 0 of 14570 tokens reused
+ok   second turn: 14608 of 14623 tokens reused
+ok   same prompt again: 14570 of 14570 tokens reused
+ok   after a restart: 14570 of 14570 tokens reused
+ok   code, greedy: 14.9 tok/s plain, 53.1 drafted
+ok   code, sampled: 14.9 tok/s plain, 48.2 drafted
+ok   maths, greedy: 14.9 tok/s plain, 52.0 drafted
+ok   maths, sampled: 14.9 tok/s plain, 41.8 drafted
+ok   prose, greedy: 14.9 tok/s plain, 21.9 drafted
+ok   prose, sampled: 14.9 tok/s plain, 19.5 drafted
+ok   reasoning: 14.9 tok/s plain, 51.1 drafted
+ok   JSON schema: 14.8 tok/s plain, 52.2 drafted
+ok   code beside prose: 14.4 tok/s plain, 46.7 drafted
+ok   prose beside code: 14.4 tok/s plain, 17.2 drafted
+rc=0
