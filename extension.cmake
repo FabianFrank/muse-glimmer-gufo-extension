@@ -15,6 +15,10 @@ gufo_extension_target(
     tokenizer.cpp
     unicode.cpp
     unicode_tables.cpp
+    vision/geometry.cpp
+    vision/prompt.cpp
+    vision/resize.cpp
+    vision/weights.cpp
     weights.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -30,6 +34,7 @@ gufo_extension_target(
   NAME gufo_muse_glimmer_hip
   SOURCES cache_adapter.cpp engine.cpp hip/device_model.cpp
     hip/draft_model.cpp hip/drafter.cpp hip/executor.cpp runner.cpp
+    vision/encoder.cpp
   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_core
     gufo_ext_cache gufo_ext_hip
 )
@@ -39,6 +44,7 @@ if(TARGET gufo_muse_glimmer_hip)
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
     SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp hip/layers.hip.cpp
       hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
+      vision/kernels.hip.cpp
     OPTIONS -O3 -fno-fast-math -ffp-contract=off
       -Wno-unused-command-line-argument)
   target_include_directories(gufo_muse_glimmer_hip PUBLIC
@@ -62,7 +68,7 @@ endif()
 # unusable without them.
 gufo_extension_target(
   NAME gufo_muse_glimmer_reference
-  SOURCES reference.cpp
+  SOURCES reference.cpp vision/reference.cpp
   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime
 )
 if(TARGET gufo_muse_glimmer_reference)
@@ -97,8 +103,10 @@ _muse_glimmer_test(config)
 _muse_glimmer_test(draft_policy)
 _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
+_muse_glimmer_test(vision)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-foreach(name IN ITEMS projection attention executor session drafter)
+foreach(name IN ITEMS projection attention executor session drafter
+    vision_encoder)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
   if(TARGET muse_glimmer_${name}_test)
@@ -144,3 +152,16 @@ endif()
 install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/inkling2-gufo.txt"
   DESTINATION share/licenses/gufo/extensions/muse_glimmer)
+
+# Encodes an image file with the oracle or the GPU; see
+# tools/compare_vision.py.
+gufo_extension_target(
+  NAME muse_glimmer_vision_probe
+  SOURCES tests/vision_probe.cpp
+  LINK_LIBRARIES gufo_muse_glimmer_hip gufo_muse_glimmer_reference
+    gufo_muse_glimmer_core gufo_ext_runtime gufo_ext_hip
+)
+if(TARGET muse_glimmer_vision_probe)
+  set_target_properties(muse_glimmer_vision_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE)
+endif()

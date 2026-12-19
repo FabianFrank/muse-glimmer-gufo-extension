@@ -69,6 +69,8 @@ public:
     /// session as if the pass ended there.
     std::span<const std::size_t> boundaries;
     std::function<void(std::size_t index)> reached;
+    /// Rows that replace embeddings, such as an image's; must outlive the call.
+    std::span<const rocm::Executor::InputRows> inputs;
   };
   /// Appends up to pass_rows tokens. False when cancelled, which leaves the
   /// session where it was.

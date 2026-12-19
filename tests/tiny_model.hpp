@@ -132,11 +132,32 @@ protected:
   std::vector<Tensor> tensors_;
 };
 
+/// kTinyConfig with an image encoder of two heads, whose first layer attends
+/// in windows of 4 x 4 patches.
+inline std::string TinyVisionConfig() {
+  std::string config = kTinyConfig;
+  config.erase(config.rfind('}'));
+  return config + R"(,
+  "out_hidden_size": 768, "projector_hidden_size": 128,
+  "projector_hidden_act": "gelu",
+  "vision_config": {
+    "num_hidden_layers": 2, "hidden_size": 192, "intermediate_size": 320,
+    "num_attention_heads": 2, "patch_size": 14, "patch_temporal": 2,
+    "merge_size": 2, "pos_emb_height": 4, "pos_emb_width": 4,
+    "layer_norm_eps": 1e-05, "hidden_act": "gelu",
+    "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+    "layer_types": ["window_attention", "full_attention"]
+  }
+})";
+}
+
 /// A random model of kTinyConfig.
 class TinyModel : public TinyFiles {
 public:
-  /// Leaves out the tensor named `omit`.
-  explicit TinyModel(const std::string& omit = {}) : TinyFiles(7) {
+  /// Leaves out the tensor named `omit`; `vision` adds the encoder of
+  /// TinyVisionConfig.
+  explicit TinyModel(const std::string& omit = {}, bool vision = false)
+      : TinyFiles(7) {
     Matrix("model.language_model.embed_tokens", 16, 512);
     Matrix("lm_head", 16, 512);
     Norm("model.language_model.norm");
@@ -156,7 +177,57 @@ public:
             "pre_feedforward_layernorm", "post_feedforward_layernorm"})
         Norm(layer + norm);
     }
-    Write(kTinyConfig, omit);
+    if (vision)
+      AddVision();
+    Write(vision ? TinyVisionConfig().c_str() : kTinyConfig, omit);
+  }
+
+private:
+  /// Quantized as the released encoder: 4-bit codes with a minimum, or INT8.
+  void Linear(const std::string& name, int rows, int cols, bool int8) {
+    std::vector<std::uint8_t> codes(std::size_t(rows) * cols / (int8 ? 1 : 2));
+    for (auto& code : codes)
+      code = std::uint8_t(random_());
+    if (int8) {
+      tensors_.push_back(
+          {name + ".weight", "I8", Shape(rows, cols), std::move(codes)});
+    } else {
+      tensors_.push_back({name + ".weight_packed", "U8", Shape(rows, cols / 2),
+                          std::move(codes)});
+      Halves(name + ".weight_min", rows, cols / 32, 0xAC00);  // ~-0.07
+    }
+    Halves(name + ".weight_scale", rows, cols / 32,
+           int8 ? 0x1000 : 0x2000);  // ~0.0005, ~0.008
+    Brain(name + ".bias", "[" + std::to_string(rows) + "]", std::size_t(rows),
+          3);
+  }
+  void AddVision() {
+    const std::string tower = "model.vision_tower.";
+    const auto norm = [&](const std::string& name) {
+      Norm(name, 192);
+      Brain(name + ".bias", "[192]", 192, 4);
+    };
+    Brain(tower + "patch_embedder.patch_embedding.weight", "[192,1176]",
+          std::size_t(192) * 1176, 5);
+    Brain(tower + "patch_embedder.position_embedding_table.weight", "[16,192]",
+          16 * 192, 1);
+    norm(tower + "ln_pre");
+    norm(tower + "ln_post");
+    for (int i = 0; i < 2; ++i) {
+      const std::string layer = tower + "layers." + std::to_string(i) + ".";
+      norm(layer + "norm1");
+      norm(layer + "norm2");
+      Linear(layer + "attn.q_proj", 192, 192, false);
+      Linear(layer + "attn.k_proj", 192, 192, false);
+      Linear(layer + "attn.v_proj", 192, 192, true);
+      Linear(layer + "attn.proj", 192, 192, false);
+      Linear(layer + "mlp.fc1", 320, 192, false);
+      Linear(layer + "mlp.fc2", 192, 320, true);
+    }
+    Brain("model.vision_adapter.fc1.weight", "[128,768]",
+          std::size_t(128) * 768, 5);
+    Brain("model.vision_adapter.fc2.weight", "[128,128]", 128 * 128, 4);
+    Brain("model.vision_projection.weight", "[512,128]", 512 * 128, 4);
   }
 };
 

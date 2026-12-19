@@ -301,6 +301,10 @@ bool Executor::Forward(std::span<const Run> runs,
     if (run.rows == 0 || run.first_position > run.cache->max_context ||
         run.rows > run.cache->max_context - run.first_position)
       throw std::invalid_argument("muse_glimmer: run out of range");
+    for (const InputRows& input : run.inputs) {
+      if (input.row > run.rows || input.count > run.rows - input.row)
+        throw std::invalid_argument("muse_glimmer: input rows out of range");
+    }
     total += run.rows;
   }
   if (total != rows)
@@ -313,6 +317,17 @@ bool Executor::Forward(std::span<const Run> runs,
   Check(hipStreamSynchronize(stream_), "forward");
   std::ranges::copy(tokens, tokens_);
   EmbedTokens(model_.embedding, tokens_, x_, rows, c.rms_eps, stream_);
+  std::size_t first = 0;
+  for (const Run& run : runs) {
+    for (const InputRows& input : run.inputs) {
+      Check(hipMemcpyAsync(
+                x_ + (first + input.row) * c.hidden_size, input.data,
+                std::size_t{input.count} * c.hidden_size * sizeof(float),
+                hipMemcpyDeviceToDevice, stream_),
+            "input rows");
+    }
+    first += run.rows;
+  }
   AddNormQuantize({.x = x_,
                    .add = nullptr,
                    .add_gain = nullptr,

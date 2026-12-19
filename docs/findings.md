@@ -2,6 +2,35 @@
 
 Newest first. Each entry says what was seen, why, and what follows from it.
 
+## transformers 5.17.0 looks image positions up with the wrong axes
+
+December 19, 2026.
+
+**Seen.** Our image encoder differed from transformers' by 5.8% before the first
+layer and by 53% in its output. The patch projection and the interpolation each
+agreed on their own.
+
+**Why.** The model was trained with the axes of its position table swapped.
+transformers 5.17.0 does not swap them. Its current source does, with a comment
+on the original code, and so does llama.cpp since #32433.
+
+**So.** We swap them. `tools/compare_vision.py` corrects older versions of
+transformers; after that the CPU reference agrees to 7e-5. A reference is a
+program with bugs too: when it disagrees, find the step and ask a second one.
+
+## The image encoder amplifies rounding
+
+December 19, 2026.
+
+**Seen.** The GPU encoder's patches differ from FP32 by 0.1% after 31 layers,
+1.5% after 34 and 3.2% in the output.
+
+**Why.** It is the model. In layers 32 to 34 any small difference grows 9 to 20
+times, also the one between two FP32 programs. The released precision,
+bfloat16, ends at 18%.
+
+**So.** Judge a kernel by the early layers, and the output against bfloat16's.
+
 ## A zero weight does not remove a value from a matrix-core sum
 
 December 19, 2026.

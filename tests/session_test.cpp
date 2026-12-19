@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/transfer_pool.hpp>
 #include <memory>
@@ -13,6 +14,7 @@
 #include "cache_adapter.hpp"
 #include "check.hpp"
 #include "engine.hpp"
+#include "reference.hpp"
 #include "tiny_model.hpp"
 
 using namespace gufo::models::muse_glimmer;
@@ -180,6 +182,63 @@ void Run(const test::TinyModel& files, const test::TinyDraft* draft_files) {
     CHECK(session(*target).position == end);
     CHECK(session(*target).logits == logits);
     CHECK(decode(*target, 20) == decode(*source, 20));
+  }
+
+  // Rows given for tokens act as the embeddings they replace, wherever a pass
+  // splits them.
+  {
+    CHECK(adapter.Invalidate(*target));
+    prefill(*target, 100);
+    const std::size_t first = 13, count = 86;
+    const std::size_t hidden = weights->config.hidden_size;
+    std::vector<float> rows(count * hidden);
+    auto replaced = tokens;
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::span row(rows.data() + i * hidden, hidden);
+      DecodeRow(weights->embedding, std::uint32_t(tokens[first + i]),
+                row.data());
+      double sum = 0.0;
+      for (const float value : row)
+        sum += double{value} * value;
+      for (float& value : row)
+        value /= float(std::sqrt(sum / double(hidden) + 1e-5));
+      replaced[first + i] = 0;
+    }
+    float* device = nullptr;
+    CHECK(hipMalloc(reinterpret_cast<void**>(&device), rows.size() * 4) ==
+          hipSuccess);
+    CHECK(hipMemcpy(device, rows.data(), rows.size() * 4,
+                    hipMemcpyHostToDevice) == hipSuccess);
+    const auto other = adapter.CreateSlot(guard);
+    const auto distance = [&](bool with_rows) {
+      CHECK(adapter.Invalidate(*other));
+      Session& s = session(*other);
+      while (s.position < 100) {
+        const std::size_t at = s.position;
+        const std::size_t end = std::min<std::size_t>(at + kPass, 100);
+        const std::size_t from = std::max(at, first);
+        const std::size_t to = std::min(end, first + count);
+        const rocm::Executor::InputRows input{
+            .data = device + (from - first) * hidden,
+            .row = std::uint32_t(from - at),
+            .count = std::uint32_t(to - std::min(from, to))};
+        Engine::PrefillControl control;
+        if (with_rows && input.count > 0)
+          control.inputs = std::span(&input, 1);
+        CHECK(engine->Prefill(s, std::span(replaced).subspan(at, end - at),
+                              control));
+      }
+      float worst = 0.0F;
+      for (std::size_t i = 0; i < s.logits.size(); ++i)
+        worst = std::max(worst,
+                         std::fabs(s.logits[i] - session(*target).logits[i]));
+      return worst;
+    };
+    const float with_rows = distance(true);
+    const float without = distance(false);
+    std::printf("input rows: %.2e, without them %.2e\n", with_rows, without);
+    CHECK(with_rows < 0.01F * without);
+    (void)hipFree(device);
   }
 
   // An incomplete restore is refused, and the slot recovers by a reset.

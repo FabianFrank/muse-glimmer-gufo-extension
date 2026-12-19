@@ -81,6 +81,16 @@ CASES = {
         {"role": "assistant", "content": "x"}, USER], tools=[PING]),
 }
 
+IMAGE = {"type": "image"}
+CASES["images"] = dict(messages=[
+    {"role": "system", "content": [{"type": "text", "text": "See"}, IMAGE]},
+    {"role": "user", "content": [
+        IMAGE, {"type": "text", "text": "a <|patch|> <"}, IMAGE, IMAGE,
+        {"type": "text", "text": "| b"}]},
+    {"role": "assistant", "content": "", "tool_calls": [call("ping", {})]},
+    {"role": "tool", "tool_call_id": "c1", "content": [
+        {"type": "text", "text": "shot"}, IMAGE]}], tools=[PING])
+
 TEXTS = [
     "", " ", "\n", "Hello, world!", "  leading and   inner  spaces ",
     "def f(x):\n    return x  # comment\n\n\n\tif a/b//c:\r\n", "I'll we'RE it's HELLOworld",

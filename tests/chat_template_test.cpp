@@ -19,9 +19,22 @@ ext::ChatMessage Message(const json::Value& value) {
       {"user", ext::ChatRole::kUser},
       {"assistant", ext::ChatRole::kAssistant},
       {"tool", ext::ChatRole::kTool}};
-  ext::ChatMessage out(kRoles.at(value.member_str("role")),
-                       value.member_str("content"), value.member_str("name"),
+  std::string content;
+  std::vector<ext::ChatMessage::ImagePart> images;
+  if (const auto* parts = value.find("content"); parts->is_array()) {
+    for (const auto& part : parts->items()) {
+      if (part.member_str("type") == "image")
+        images.push_back({.offset = content.size(), .bytes = nullptr});
+      else
+        content += part.member_str("text");
+    }
+  } else {
+    content = parts->str();
+  }
+  ext::ChatMessage out(kRoles.at(value.member_str("role")), content,
+                       value.member_str("name"),
                        value.member_str("reasoning_content"));
+  out.images = std::move(images);
   out.tool_call_id = value.member_str("tool_call_id");
   if (const auto* calls = value.find("tool_calls")) {
     for (const auto& item : calls->items()) {

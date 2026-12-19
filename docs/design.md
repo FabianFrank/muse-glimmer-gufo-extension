@@ -33,6 +33,7 @@ directory define all of it.
 | `engine` | Sessions: prefill, decode, verify, draft |
 | `draft_policy` | Which drafts to propose and verify |
 | `cache_adapter`, `hip/state_copy` | Checkpoints for Gufo's prompt cache |
+| `vision/` | Images; see [vision.md](vision.md) |
 | `runner` | Gufo's text runner: requests, sampling, grammars, budgets |
 
 Two executors share the weights, one for prefill passes of 2,048 rows and one

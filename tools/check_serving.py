@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Checks the real model through `gufo serve llm`.
 
-  check_serving.py --gufo BIN --model DIR --draft DIR {drafting,chat,cache}...
+  check_serving.py --gufo BIN --model DIR --draft DIR CHECK...
 
 drafting  replies with and without the drafter are identical; prints the speed
 chat      reasoning, tools, JSON schemas, budgets and parallel requests
+images    shapes are seen, reused and told apart, with and without the drafter
 cache     a long prompt is reused from memory, and from disk after a restart
 
 Starts its own servers and stops only those.
 """
 
 import argparse
+import base64
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 CODE = ("Write a Python class for an LRU cache with get, put and a size limit, "
         "with docstrings and a few tests.")
@@ -183,6 +187,70 @@ def chat(args):
         check("two at once", "Rome" in a["text"] and b["text"], (a, b))
 
 
+def picture(left, right, width=640, height=360):
+    """A PNG of a square in the left half and a disc in the right one."""
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            square = 60 <= x < 260 and 80 <= y < 280
+            disc = (x - 480) ** 2 + (y - 180) ** 2 < 100 ** 2
+            rows += bytes(left if square else right if disc else (245,) * 3)
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data)))
+
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))
+    url = "data:image/png;base64," + base64.b64encode(png).decode()
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def images(args):
+    red, green, blue = (210, 30, 30), (30, 150, 50), (30, 60, 210)
+    text = {"type": "text", "text": "Which shapes do you see, from left to "
+            "right, and in which colors? One short sentence."}
+    replies = []
+    for options in ([], drafter(args)):
+        label = "drafted" if options else "plain"
+        with Server(args, *options) as server:
+            first = [{"role": "user", "content": [picture(red, blue), text]}]
+            r = server.ask(first, **DIRECT)
+            said = r["text"].lower()
+            check(f"{label}: one image", "red" in said and "blue" in said and
+                  "square" in said and "circle" in said and
+                  said.index("red") < said.index("blue"), said)
+            replies.append(r["text"])
+            r = server.ask([*first, r["message"], {
+                "role": "user", "content": "And what color is the background?"}],
+                **DIRECT)
+            check(f"{label}: second turn, {r['usage']['cached_tokens']} of "
+                  f"{r['usage']['prompt_tokens']} tokens reused",
+                  "white" in r["text"].lower() and
+                  r["usage"]["cached_tokens"] > 250, r)
+            r = server.ask([{"role": "user", "content":
+                             [picture(green, blue), text]}], **DIRECT)
+            check(f"{label}: another image of the same size",
+                  "green" in r["text"].lower() and "red" not in r["text"].lower(),
+                  r["text"])
+            r = server.ask([{"role": "user", "content": [
+                {"type": "text", "text": "First:"}, picture(red, blue),
+                {"type": "text", "text": "Second:"}, picture(green, blue),
+                {"type": "text", "text": "Which colors changed, from what to "
+                 "what?"}]}], reasoning_effort="low")
+            said = r["text"].lower()
+            check(f"{label}: two images", "red" in said and "green" in said, said)
+            a, b = server.together(
+                ([{"role": "user", "content": [picture(blue, green), text]}],
+                 DIRECT), (MATHS, DIRECT))
+            check(f"{label}: beside another chat", "blue" in a["text"].lower() and
+                  "green" in a["text"].lower() and len(b["text"]) > 200, (a, b))
+    check("the same reply with and without drafting", replies[0] == replies[1],
+          replies)
+
+
 def cache(args):
     colors = "red", "blue", "green", "amber"
     lines = [f"Record {i}: the {colors[i % 4]} crate number {i * 37 % 1009} "
@@ -222,7 +290,8 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft", required=True)
     parser.add_argument("--port", type=int, default=18431)
-    checks = {"drafting": drafting, "chat": chat, "cache": cache}
+    checks = {"drafting": drafting, "chat": chat, "images": images,
+              "cache": cache}
     parser.add_argument("checks", nargs="+", choices=checks)
     args = parser.parse_args()
     for name in args.checks:

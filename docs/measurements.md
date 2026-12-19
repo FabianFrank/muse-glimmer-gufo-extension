@@ -39,6 +39,29 @@ Milliseconds, from `muse_glimmer_draft_probe ... bench`:
 Computing the drafter's context adds about 1 ms to a forward and lowers prefill
 from 730 to 720 tok/s.
 
+## Images
+
+Encoding one image, from `muse_glimmer_vision_probe MODEL IMAGE time`. The first
+image also uploads the weights, 0.7 s.
+
+| Image | Resized | Tokens | Prepare | Encode |
+| --- | --- | ---: | ---: | ---: |
+| 512×384 | 532×392 | 266 | 4 ms | 187 ms |
+| 1210×845 | 1204×840 | 1,290 | 19 ms | 988 ms |
+| 1920×1080 | 1932×1092 | 2,691 | 44 ms | 2,325 ms |
+| 4000×3000 | 2044×1540 | 4,015 | 220 ms | 3,959 ms |
+
+The encoder holds 3.7 to 4.0 GiB once it has seen an image.
+
+Relative RMS difference from transformers 5.17.0 in FP32, with its position axes
+corrected, on the 1210×845 image; from `tools/compare_vision.py --bfloat16`:
+
+| | Before layer 0 | After layer 31 | After layer 50 | Output |
+| --- | ---: | ---: | ---: | ---: |
+| CPU reference, FP32 | 5.3e-7 | 1.5e-6 | 6.1e-5 | 7.4e-5 |
+| GPU, binary16 | 3.7e-4 | 1.1e-3 | 3.8e-2 | 3.2e-2 |
+| transformers, bfloat16 | 3.0e-3 | 1.5e-2 | 2.1e-1 | 1.8e-1 |
+
 ## Startup
 
 1.5 s; 8.2 s with `--cache-disk`, which hashes the weights, and 9.0 s with the

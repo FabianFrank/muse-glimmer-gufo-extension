@@ -24,6 +24,8 @@
 #include "engine.hpp"
 #include "output_stream.hpp"
 #include "tokenizer.hpp"
+#include "vision/encoder.hpp"
+#include "vision/prompt.hpp"
 
 namespace gufo::models::muse_glimmer {
 namespace {
@@ -43,7 +45,32 @@ constexpr std::size_t kLayerGroups = 26;
 struct ReplyContext final : ext::TextPromptContext {
   bool in_answer{false};
   bool tools{false};
-  [[nodiscard]] bool TokenizationIndependent() const override { return true; }
+  TokenId patch{0};
+  std::vector<vision::PlacedImage> images;
+
+  void Place(std::vector<vision::PlacedImage> placed) {
+    images = std::move(placed);
+    auto identity = vision::Identify(images);
+    cache_identity = std::move(identity.all);
+    cache_prefixes = std::move(identity.prefixes);
+  }
+  [[nodiscard]] bool TokenizationIndependent() const override {
+    return images.empty();
+  }
+  [[nodiscard]] std::shared_ptr<const ext::TextPromptContext> Realigned(
+      std::span<const Token> tokens, std::size_t common, std::size_t seam,
+      std::size_t aligned_seam) const override {
+    auto moved =
+        vision::Realign(images, tokens, patch, common, seam, aligned_seam);
+    if (!moved)
+      return nullptr;
+    auto out = std::make_shared<ReplyContext>();
+    out->in_answer = in_answer;
+    out->tools = tools;
+    out->patch = patch;
+    out->Place(std::move(*moved));
+    return out;
+  }
 };
 
 /// Ends a thought that spent its budget. The host's own budget counts from
@@ -76,6 +103,8 @@ public:
 
   CancellationCheck cancelled;
   std::shared_ptr<const ReplyContext> reply;
+  /// Each image's rows, from when a prefill reaches it until it is past it.
+  std::vector<std::shared_ptr<const vision::Encoder::Embedding>> image_rows;
   OutputStream stream;
   ThoughtBudget budget;
   DraftBackoff backoff;
@@ -106,9 +135,12 @@ std::string Today() {
 
 class Runner final : public ext::HipTextModelRunner {
 public:
+  /// `vision` is null for a model without an image encoder.
   Runner(std::shared_ptr<Engine> engine, std::unique_ptr<Tokenizer> tokenizer,
-         cache::Identity identity, bool durable)
+         std::unique_ptr<vision::Encoder> vision, cache::Identity identity,
+         bool durable)
       : engine_(std::move(engine)),
+        vision_(std::move(vision)),
         tokenizer_(std::move(tokenizer)),
         identity_(std::move(identity)),
         durable_(durable),
@@ -119,7 +151,12 @@ public:
         end_of_text_(Special("<|end_of_text|>")),
         close_thought_(tokenizer_->Encode("<|eom|><|start|>assistant")),
         close_into_answer_(tokenizer_->Encode(
-            "<|eom|><|start|>assistant to=user<|message|>")) {}
+            "<|eom|><|start|>assistant to=user<|message|>")) {
+    if (vision_)
+      image_tokens_ = {.start = Special("<|image_start|>"),
+                       .patch = Special(kImagePlaceholder),
+                       .end = Special("<|image_end|>")};
+  }
 
   [[nodiscard]] ext::TextRunnerDescriptor Descriptor() const override {
     ext::TextRunnerDescriptor out;
@@ -133,6 +170,7 @@ public:
     out.capabilities.in_pass_checkpoint = true;
     out.capabilities.max_in_pass_checkpoints = kMaxInPassCheckpoints;
     out.capabilities.prefill_rollback = true;
+    out.capabilities.supports_vision = vision_ != nullptr;
     if (engine_->has_drafter()) {
       out.capabilities.multi_token_decode = true;
       out.capabilities.batched_multi_token_decode = true;
@@ -160,8 +198,13 @@ public:
     out.retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes();
     std::size_t free = 0;
     std::size_t total = 0;
+    // The encoder takes its memory when the first image arrives.
+    const std::size_t later =
+        vision_ ? vision_->MaxBytes() -
+                      std::min(vision_->MaxBytes(), vision_->ResidentBytes())
+                : 0;
     if (hipMemGetInfo(&free, &total) == hipSuccess)
-      out.state_capacity_bytes = free;
+      out.state_capacity_bytes = free - std::min(free, later);
     out.requires_device_runtime_lock = true;
     return out;
   }
@@ -223,20 +266,19 @@ public:
   }
   [[nodiscard]] std::optional<std::vector<Token>> RenderAndTokenize(
       const ext::ChatRequest& request) const override {
-    return tokenizer_->Encode(Render(request).text);
+    return Tokenize(request).tokens;
   }
   [[nodiscard]] std::optional<ext::TextPreparedPrompt> PreparePrompt(
       const ext::ChatRequest& request) const override {
-    const auto rendered = Render(request);
-    const std::string_view text = rendered.text;
+    auto prompt = Tokenize(request);
     ext::TextPreparedPrompt out;
-    // The system message ends in a special token, so the halves tokenize
-    // apart.
-    out.tokens = tokenizer_->Encode(text.substr(0, rendered.system_end));
-    out.shared_prefix_tokens = out.tokens.size();
-    const auto rest = tokenizer_->Encode(text.substr(rendered.system_end));
-    out.tokens.insert(out.tokens.end(), rest.begin(), rest.end());
+    out.tokens = std::move(prompt.tokens);
+    out.shared_prefix_tokens = prompt.system_tokens;
     auto reply = std::make_shared<ReplyContext>();
+    if (!prompt.images.empty()) {
+      reply->patch = image_tokens_.patch;
+      reply->Place(std::move(prompt.images));
+    }
     reply->tools = !Tools(request).empty();
     reply->in_answer =
         ResolveChatOptions(request.reasoning, reply->tools).answer_directly;
@@ -257,6 +299,9 @@ public:
     s.reply = std::dynamic_pointer_cast<const ReplyContext>(context);
     if (context && !s.reply)
       throw std::invalid_argument("not a Muse Glimmer prompt context");
+    s.image_rows.clear();
+    if (s.reply)
+      s.image_rows.resize(s.reply->images.size());
     s.stream = s.reply ? OutputStream(s.reply->in_answer, s.reply->tools)
                        : OutputStream();
     s.budget = {};
@@ -341,9 +386,17 @@ public:
                              .count();
       };
     }
+    std::vector<rocm::Executor::InputRows> inputs;
+    if (!ImageInputs(s, offset, rows, &inputs))
+      return {.interrupted = true};
+    control.inputs = inputs;
     if (!engine_->Prefill(s.session(),
                           EngineTokens(prompt.subspan(offset, rows)), control))
       return {.interrupted = true};
+    for (std::size_t i = 0; i < s.image_rows.size(); ++i) {
+      if (s.reply->images[i].end() <= offset + rows)
+        s.image_rows[i].reset();
+    }
     return {.consumed_tokens = rows,
             .decode_ready = offset + rows == prompt.size(),
             .checkpoint_ms = checkpoint_ms};
@@ -479,6 +532,78 @@ private:
     auto options = ResolveChatOptions(request.reasoning, !tools.empty());
     options.current_date = Today();
     return RenderChat(request.messages, tools, options);
+  }
+  struct Prompt {
+    std::vector<TokenId> tokens;
+    std::size_t system_tokens{0};
+    std::vector<vision::PlacedImage> images;
+  };
+  [[nodiscard]] Prompt Tokenize(const ext::ChatRequest& request) const {
+    const auto rendered = Render(request);
+    std::vector<std::shared_ptr<const vision::PreparedImage>> images;
+    for (const auto& message : request.messages) {
+      for (const auto& image : message.images) {
+        if (!vision_)
+          throw std::invalid_argument("this model has no image encoder");
+        if (!image.bytes)
+          throw std::invalid_argument("an image has no data");
+        images.push_back(vision::PrepareImage(*image.bytes, vision_->config()));
+      }
+    }
+    Prompt out;
+    std::span<const std::shared_ptr<const vision::PreparedImage>> left = images;
+    const auto append = [&](std::string_view text) {
+      const auto tokens = tokenizer_->Encode(text);
+      if (images.empty())
+        out.tokens.insert(out.tokens.end(), tokens.begin(), tokens.end());
+      else
+        vision::Expand(tokens, image_tokens_, &left, &out.tokens, &out.images);
+    };
+    // The system message ends in a special token, so the halves tokenize
+    // apart.
+    const std::string_view text = rendered.text;
+    append(text.substr(0, rendered.system_end));
+    out.system_tokens = out.tokens.size();
+    append(text.substr(rendered.system_end));
+    if (!left.empty())
+      throw std::logic_error("muse_glimmer: an image has no place");
+    return out;
+  }
+
+  /// The image rows of the pass of `rows` tokens at `offset`, encoding the
+  /// images it reaches first. False when the request was cancelled.
+  [[nodiscard]] bool ImageInputs(
+      State& state, std::size_t offset, std::size_t rows,
+      std::vector<rocm::Executor::InputRows>* inputs) const {
+    for (std::size_t i = 0; i < state.image_rows.size(); ++i) {
+      const auto& placed = state.reply->images[i];
+      const std::size_t first = std::max(offset, placed.first);
+      const std::size_t end = std::min(offset + rows, placed.end());
+      if (first >= end)
+        continue;
+      auto& encoded = state.image_rows[i];
+      if (!encoded) {
+        encoded =
+            vision_->Encode(placed.image->pixels,
+                            {.between =
+                                 [&state] {
+                                   if (state.cancelled && state.cancelled())
+                                     return false;
+                                   if (state.prefill_yield_groups() > 1)
+                                     state.YieldPrefill();
+                                   return true;
+                                 },
+                             .residuals = {}});
+        if (!encoded)
+          return false;
+      }
+      inputs->push_back(
+          {.data = encoded->data() +
+                   (first - placed.first) * std::size_t{encoded->width()},
+           .row = static_cast<std::uint32_t>(first - offset),
+           .count = static_cast<std::uint32_t>(end - first)});
+    }
+    return true;
   }
   [[nodiscard]] std::size_t PassRows(std::span<const Token> prompt,
                                      std::size_t offset,
@@ -711,11 +836,13 @@ private:
   }
 
   std::shared_ptr<Engine> engine_;
+  std::unique_ptr<vision::Encoder> vision_;
   std::unique_ptr<Tokenizer> tokenizer_;
   cache::Identity identity_;
   bool durable_;
   TokenId start_, message_, eom_, eot_, end_of_text_;
   std::vector<TokenId> close_thought_, close_into_answer_;
+  vision::ImageTokens image_tokens_;
   /// Greedy and sampled drafts, learned across requests. The host runs decode
   /// steps one at a time.
   mutable DraftCalibration calibration_[2] = {DraftCalibration(false),
@@ -775,7 +902,9 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
         speculative.backend != ext::TextSpeculativeBackend::kDisabled)
       return fail("only dflash2 drafting is supported");
     if (!options.vision_model_path.empty())
-      return fail("images are not supported yet");
+      return fail(
+          "the image encoder is in the model directory; "
+          "leave --mmproj out");
     std::string why;
     auto tokenizer = Tokenizer::FromDirectory(options.model_path, &why);
     if (!tokenizer)
@@ -786,6 +915,12 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
     const Config& config = weights->config;
     if (tokenizer->size() != config.vocab_size)
       return fail("tokenizer.json and config.json differ in vocabulary");
+    auto vision_weights = vision::VisionWeights::Open(options.model_path, &why);
+    if (!vision_weights && !why.empty())
+      return fail(why);
+    std::unique_ptr<vision::Encoder> vision;
+    if (vision_weights)
+      vision = std::make_unique<vision::Encoder>(std::move(vision_weights));
     const std::uint32_t context =
         options.max_context != 0
             ? options.max_context
@@ -826,7 +961,8 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
                                  EngineOptions{.max_context = context});
     auto identity = Identity(*engine, artifact);
     return std::make_shared<Runner>(std::move(engine), std::move(tokenizer),
-                                    std::move(identity), durable);
+                                    std::move(vision), std::move(identity),
+                                    durable);
   } catch (const std::exception& exception) {
     return fail(exception.what());
   }

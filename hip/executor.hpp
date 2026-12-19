@@ -65,11 +65,19 @@ public:
   void Forward(KvCache& cache, std::span<const std::int32_t> tokens,
                std::uint32_t first_position, std::uint32_t logit_rows);
 
+  /// `count` device rows [count][hidden], normalized like embeddings, in place
+  /// of those of a run's tokens from `row` on.
+  struct InputRows {
+    const float* data;
+    std::uint32_t row;
+    std::uint32_t count;
+  };
   /// `rows` consecutive positions of one cache.
   struct Run {
     KvCache* cache;
     std::uint32_t rows;
     std::uint32_t first_position;
+    std::span<const InputRows> inputs{};
   };
   /// Called after each layer but the last, which may still be running. False
   /// abandons the forward.

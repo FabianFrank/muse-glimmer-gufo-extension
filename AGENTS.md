@@ -38,10 +38,12 @@ The tests use tiny random models and take seconds. These need the real one:
 | Sampling, drafting | `tools/check_serving.py ... drafting` |
 | Chat template, output stream, grammars | `tools/check_serving.py ... chat` |
 | Sessions, prompt cache | `tools/check_serving.py ... cache` |
+| Image encoder | `tools/compare_vision.py --probe PROBE --model MODEL IMAGE` |
+| Image prompts | `tools/check_serving.py ... images` |
 
 ## Working rules
 
-- The CPU reference (`reference.cpp`) defines what is right. Write it first and
+- The CPU reference (`reference.cpp`, `vision/reference.cpp`) defines what is right. Write it first and
   test the kernels against it.
 - Show that a new regression test fails without the fix. INT8 rounding hides
   most small errors, so compare values before they are rounded.

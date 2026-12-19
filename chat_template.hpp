@@ -10,6 +10,9 @@
 
 namespace gufo::models::muse_glimmer {
 
+/// What the template writes for an image.
+inline constexpr std::string_view kImagePlaceholder = "<|patch|>";
+
 struct ChatOptions {
   /// The template's "Reasoning strength": 8, 32, 256 or 512.
   int reasoning_strength{512};
@@ -36,8 +39,9 @@ struct RenderedPrompt {
 
 /// Renders as the checkpoint's chat_template.jinja (SHA-256 in
 /// tests/fixtures/chat_template.json). Request text cannot spell special
-/// tokens: like the template, this breaks every "<|" in it. Throws
-/// std::invalid_argument where the template raises, and for images.
+/// tokens: like the template, this breaks every "<|" in it. So the text holds
+/// kImagePlaceholder once per image, in the order of the messages and of the
+/// images in them. Throws std::invalid_argument where the template raises.
 [[nodiscard]] RenderedPrompt RenderChat(
     std::span<const ext::ChatMessage> messages,
     std::span<const ext::ChatTool> tools, const ChatOptions& options);

@@ -12,7 +12,8 @@ Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
 **In development.** Text generation works: chat, tool calls, JSON schemas,
 reasoning effort and budgets, prompt reuse from memory or disk, up to eight
-requests decoding together, and DFlash2 drafting. Images are missing.
+requests decoding together, DFlash2 drafting, and images. Video is not
+supported.
 
 ## Use
 
@@ -31,6 +32,15 @@ gufo serve llm --model /path/to/Muse-Glimmer-1.5-30B-INT4 --context 65536
   `parallel_tool_calls: false` are.
 - `--cache-disk` hashes the weights at startup. With the files already in
   memory that takes about 7 seconds.
+
+### Images
+
+Send them as usual, as `image_url` parts with a data URL. An image takes up to
+4,096 tokens, about one per 28×28 pixels, and larger ones are scaled down. The
+encoder is part of the model's directory, so leave `--mmproj` out.
+
+The first image loads the encoder, which then keeps about 4 GB of memory. A
+1920×1080 image takes 2.3 seconds to encode.
 
 ### Drafting
 

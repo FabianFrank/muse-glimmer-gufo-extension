@@ -43,9 +43,17 @@ std::string EscapeJson(const std::string& text) {
 }
 
 std::string Content(const ext::ChatMessage& message) {
-  if (!message.images.empty())
-    throw std::invalid_argument("Muse Glimmer does not support images yet");
-  return Escape(message.content + message.framing_suffix);
+  const std::string text = message.content + message.framing_suffix;
+  std::string out;
+  std::size_t at = 0;
+  for (const auto& image : message.images) {
+    if (image.offset < at || image.offset > message.content.size())
+      throw std::invalid_argument("image offsets are out of order");
+    out += Escape(text.substr(at, image.offset - at));
+    out += kImagePlaceholder;
+    at = image.offset;
+  }
+  return out + Escape(text.substr(at));
 }
 
 bool IsInstruction(const ext::ChatMessage& message) {

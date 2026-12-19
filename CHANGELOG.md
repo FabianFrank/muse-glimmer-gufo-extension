@@ -15,3 +15,5 @@
 - Draft with DFlash2, with the same output as without.
 - Keep what unused cache slots hold from changing the last bit of attention.
 - Add `AGENTS.md`, `docs/` and `tools/check_serving.py`.
+- Read images: preparation, the image encoder on the GPU and in the CPU reference,
+  and prompts that mix images and text.

@@ -68,8 +68,10 @@ bool Engine::Prefill(Session& session, std::span<const std::int32_t> tokens,
       return true;
     };
   }
-  const rocm::Executor::Run run{
-      .cache = session.cache.get(), .rows = rows, .first_position = start};
+  const rocm::Executor::Run run{.cache = session.cache.get(),
+                                .rows = rows,
+                                .first_position = start,
+                                .inputs = control.inputs};
   if (!prefill_.Forward(std::span(&run, 1), tokens, 1, between))
     return false;
   std::vector<float> last;
