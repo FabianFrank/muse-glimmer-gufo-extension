@@ -1,5 +1,8 @@
 // gpu_probe MODEL_DIR TOKENS check  the GPU's logits against the oracle's
 // gpu_probe MODEL_DIR TOKENS bench  prefill and decode speed
+// gpu_probe MODEL_DIR TOKENS logits FIRST PREFILL DECODE
+//   writes the logits from position FIRST on as FP32 [rows][vocab], evaluated
+//   in prompt passes and as in decoding; see tools/compare_text.py
 // TOKENS is a text file of token ids; bench repeats them as needed.
 #include <algorithm>
 #include <chrono>
@@ -184,11 +187,48 @@ void Bench(const rocm::DeviceModel& model, std::vector<std::int32_t> tokens) {
   }
 }
 
+void WriteLogits(const rocm::DeviceModel& model,
+                 std::span<const std::int32_t> tokens, std::uint32_t first,
+                 const char* prefill, const char* decode) {
+  constexpr std::uint32_t kPass = 2048;
+  const auto rows = static_cast<std::uint32_t>(tokens.size());
+  if (first >= rows)
+    throw std::runtime_error("FIRST is past the last token");
+  rocm::Executor executor(model, kPass, kPass, rows);
+  std::vector<float> logits;
+  const auto run = [&](const char* path, std::uint32_t width) {
+    std::string error;
+    const auto cache = executor.CreateCache(rows, &error);
+    if (!cache)
+      throw std::runtime_error(error);
+    std::ofstream output(path, std::ios::binary);
+    for (std::uint32_t at = 0, count = 0; at < rows; at += count) {
+      // Passes before FIRST end there, so that only `width` differs after it.
+      const bool scored = at >= first;
+      count = std::min(scored ? width : kPass, (scored ? rows : first) - at);
+      executor.Forward(*cache, tokens.subspan(at, count), at,
+                       scored ? count : 1);
+      executor.ReadLogits(&logits);
+      if (scored)
+        output.write(reinterpret_cast<const char*>(logits.data()),
+                     std::streamsize(logits.size() * sizeof(float)));
+    }
+    if (!output.flush())
+      throw std::runtime_error(std::string("writing ") + path);
+  };
+  run(prefill, kPass);
+  run(decode, 16);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 4) {
-    std::fprintf(stderr, "usage: %s MODEL_DIR TOKENS check|bench\n", argv[0]);
+  const std::string_view mode = argc > 3 ? argv[3] : "";
+  if (argc != (mode == "logits" ? 7 : 4)) {
+    std::fprintf(stderr,
+                 "usage: %s MODEL_DIR TOKENS check|bench\n"
+                 "       %s MODEL_DIR TOKENS logits FIRST PREFILL DECODE\n",
+                 argv[0], argv[0]);
     return 2;
   }
   try {
@@ -205,8 +245,10 @@ int main(int argc, char** argv) {
         std::istream_iterator<std::int32_t>(input), {}};
     if (tokens.empty())
       throw std::runtime_error("no tokens");
-    if (std::string_view(argv[3]) == "bench")
+    if (mode == "bench")
       Bench(*model, tokens);
+    else if (mode == "logits")
+      WriteLogits(*model, tokens, std::stoul(argv[4]), argv[5], argv[6]);
     else
       CheckLogits(*weights, *model, tokens);
   } catch (const std::exception& exception) {

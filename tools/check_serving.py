@@ -7,6 +7,8 @@ drafting  replies with and without the drafter are identical; prints the speed
 chat      reasoning, tools, JSON schemas, budgets and parallel requests
 images    shapes are seen, reused and told apart, with and without the drafter
 cache     a long prompt is reused from memory, and from disk after a restart
+long      facts hidden at eleven depths of a long text (--text) are found, with
+          prompts of up to 260,000 tokens
 
 Starts its own servers and stops only those.
 """
@@ -43,14 +45,14 @@ def check(name, passed, detail=""):
 
 
 class Server:
-    def __init__(self, args, *options):
+    def __init__(self, args, *options, context=65536):
         self.url = f"http://127.0.0.1:{args.port}"
         self.log = tempfile.NamedTemporaryFile(
             prefix="muse_server_", suffix=".log", delete=False)
         self.process = subprocess.Popen(
             [args.gufo, "serve", "llm", "--model", args.model, "--host",
              "127.0.0.1", "--port", str(args.port), "--sessions", "2",
-             "--context", "65536", *options],
+             "--context", str(context), *options],
             stdout=self.log, stderr=subprocess.STDOUT)
 
     def __enter__(self):
@@ -76,7 +78,7 @@ class Server:
             self.url + "/v1/chat/completions", json.dumps(body).encode(),
             {"Content-Type": "application/json"})
         try:
-            reply = json.load(urllib.request.urlopen(request, timeout=400))
+            reply = json.load(urllib.request.urlopen(request, timeout=3600))
         except urllib.error.HTTPError as error:
             sys.exit(f"{error.code}: {error.read().decode()[:600]}")
         message = reply["choices"][0]["message"]
@@ -283,6 +285,61 @@ def cache(args):
                    ("disk",))
 
 
+def long(args):
+    """Every question of a length follows the same text, so it is read once."""
+    places = [(city, color) for city in ("Trento", "Bergen", "Cork", "Leiden")
+              for color in ("red", "blue", "green")]
+    absent = places.pop()
+    text = open(args.text, encoding="utf-8").read()
+    low = {"reasoning_effort": "low", "max_tokens": 2500}
+    with Server(args, *drafter(args), context=262144) as server:
+        sample = server.ask(text[:60000], max_tokens=1)["usage"]["prompt_tokens"]
+        for length in args.lengths:
+            paragraphs = text[:int(60000 / sample * length)].split("\n\n")
+            codes = [str(10007 + (i * 48611 + length * 7) % 89989)
+                     for i in range(len(places))]
+            for i in reversed(range(len(places))):
+                at = round(i / (len(places) - 1) * len(paragraphs))
+                city, color = places[i]
+                paragraphs.insert(at, f"The access code of the {color} warehouse "
+                                      f"in {city} is {codes[i]}.")
+            document = "\n\n".join(paragraphs)
+
+            def ask(question):
+                start = time.time()
+                reply = server.ask(f"{document}\n\n---\n\n{question}", **low)
+                usage = reply["usage"]
+                print(f"     {usage['prompt_tokens']} tokens, "
+                      f"{usage['cached_tokens']} reused, {time.time() - start:.1f} s, "
+                      f"prefill {usage['prompt_tokens_per_second']:.0f} tok/s, "
+                      f"decode {usage['completion_tokens_per_second']:.1f} tok/s, "
+                      f"finish {reply['finish']}", flush=True)
+                return reply["text"]
+
+            found = []
+            for (city, color), code in zip(places, codes):
+                said = ask(f"What is the access code of the {color} warehouse in "
+                           f"{city}? Answer with the number only.")
+                found.append(code in said)
+                if not found[-1]:
+                    print(f"     {color} {city}: {code}, not {said!r}", flush=True)
+            check(f"{length}: {sum(found)} of {len(found)} facts", all(found), found)
+            said = ask("The text gives access codes of several warehouses. List "
+                       "all of those codes in the order they appear, one per line, "
+                       "numbers only.")
+            listed = [word for word in said.split() if word in codes]
+            check(f"{length}: all in order", listed == codes, said)
+            total = int(codes[1]) + int(codes[-2])
+            (city, color), (other, shade) = places[1], places[-2]
+            said = ask(f"Add the access code of the {color} warehouse in {city} and "
+                       f"that of the {shade} warehouse in {other}. Answer with the "
+                       "sum only.").replace(",", "")
+            check(f"{length}: sum of two", str(total) in said, (total, said))
+            said = ask(f"What is the access code of the {absent[1]} warehouse in "
+                       f"{absent[0]}? If the text does not give it, answer UNKNOWN.")
+            check(f"{length}: an absent one", "UNKNOWN" in said, said)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -290,8 +347,11 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft", required=True)
     parser.add_argument("--port", type=int, default=18431)
+    parser.add_argument("--text", help="a long plain text, for the long check")
+    parser.add_argument("--lengths", type=int, nargs="+",
+                        default=[16000, 64000, 128000, 250000])
     checks = {"drafting": drafting, "chat": chat, "images": images,
-              "cache": cache}
+              "cache": cache, "long": long}
     parser.add_argument("checks", nargs="+", choices=checks)
     args = parser.parse_args()
     for name in args.checks:
