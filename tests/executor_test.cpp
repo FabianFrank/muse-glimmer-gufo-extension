@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -86,9 +87,19 @@ int main() {
               prefill_error);
   CHECK(decode_error < 0.05 && prefill_error < 0.05);
 
-  for (const std::uint32_t rows : {2U, 3U, 5U, 7U, 8U, 13U, 16U}) {
+  std::mt19937 random(3);
+  for (const std::uint32_t rows : {1U, 2U, 3U, 5U, 7U, 8U, 13U, 16U}) {
     const auto cache = executor.CreateCache(kContext, &error);
     CHECK(cache);
+    // Whatever slots hold before they are written must not change a bit.
+    std::vector<std::uint16_t> noise(cache->bytes / 2);
+    for (auto& value : noise) {
+      const auto bits = random();
+      value = static_cast<std::uint16_t>((bits & 0x83FFU) | ((bits >> 16) % 31)
+                                                                << 10U);
+    }
+    CHECK(hipMemcpy(cache->allocation, noise.data(), cache->bytes,
+                    hipMemcpyHostToDevice) == hipSuccess);
     for (std::uint32_t t = 0; t < tokens.size(); t += rows) {
       const auto count =
           std::min(rows, static_cast<std::uint32_t>(tokens.size()) - t);

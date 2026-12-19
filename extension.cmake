@@ -98,7 +98,7 @@ _muse_glimmer_test(draft_policy)
 _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
-foreach(name IN ITEMS projection executor session drafter)
+foreach(name IN ITEMS projection attention executor session drafter)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
   if(TARGET muse_glimmer_${name}_test)

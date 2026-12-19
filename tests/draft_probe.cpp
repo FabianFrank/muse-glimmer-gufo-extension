@@ -4,16 +4,21 @@
 //   activations, and the GPU.
 // draft_probe MODEL_DIR DRAFT_DIR bench
 //   Times the target's forwards, with the drafter's context, and the blocks.
+// draft_probe MODEL_DIR DRAFT_DIR exact PROMPT...
+//   Whether forwards of several tokens give the bits of one token at a time.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "chat_template.hpp"
@@ -165,6 +170,90 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
   }
 }
 
+void Exact(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
+           const Text& text) {
+  const auto prompt = static_cast<std::uint32_t>(text.prompt);
+  const std::uint32_t count =
+      std::min<std::uint32_t>(kReply, text.tokens.size() - prompt);
+  constexpr std::uint32_t context = 32768;
+  const std::size_t vocab = model.config.vocab_size;
+  const std::size_t hidden = model.config.hidden_size;
+  rocm::Executor prefill(model, prompt, 1, context, &draft);
+  rocm::Executor drafting(model, 16, 16, context, &draft);
+  rocm::Executor plain(model, 16, 16, context);
+  std::string error;
+  const auto cache = prefill.CreateCache(context, &error);
+  if (!cache)
+    throw std::runtime_error(error);
+  // Hashes of each position's residual after each layer and of its logits.
+  using Trace = std::vector<std::vector<std::size_t>>;
+  int fill = 0;
+  const auto run = [&](rocm::Executor& decode, std::uint32_t width,
+                       bool layers) {
+    Trace trace(count);
+    // Slots no token has written yet must not matter.
+    if (hipMemset(cache->allocation, std::exchange(fill, 0x7A), cache->bytes) !=
+        hipSuccess)
+      throw std::runtime_error("filling the cache");
+    prefill.Forward(*cache, std::span(text.tokens).first(prompt), 0, 1);
+    prefill.Synchronize();
+    std::uint32_t at = 0;
+    const auto add = [&](const std::vector<float>& rows, std::size_t cols) {
+      for (std::size_t r = 0; r * cols < rows.size(); ++r)
+        trace[at + r].push_back(std::hash<std::string_view>{}(
+            {reinterpret_cast<const char*>(&rows[r * cols]),
+             cols * sizeof(float)}));
+    };
+    if (layers)
+      decode.SetTap([&](std::uint32_t, const float* x, std::uint32_t rows,
+                        hipStream_t stream) {
+        std::vector<float> host(rows * hidden);
+        if (hipStreamSynchronize(stream) != hipSuccess ||
+            hipMemcpy(host.data(), x, host.size() * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess)
+          throw std::runtime_error("reading residuals");
+        add(host, hidden);
+      });
+    std::vector<float> logits;
+    for (; at < count; at += width) {
+      const std::uint32_t rows = std::min(width, count - at);
+      decode.Forward(*cache, std::span(text.tokens).subspan(prompt + at, rows),
+                     prompt + at, rows);
+      decode.ReadLogits(&logits);
+      add(logits, vocab);
+    }
+    decode.SetTap({});
+    return trace;
+  };
+  for (const bool layers : {false, true}) {
+    const Trace want = run(drafting, 1, layers);
+    for (rocm::Executor* decode : {&plain, &drafting}) {
+      for (const std::uint32_t width : {1U, 2U, 5U, 13U, 16U}) {
+        const Trace got = run(*decode, width, layers);
+        std::size_t differ = 0;
+        std::size_t first = count;
+        for (std::size_t t = 0; t < count; ++t) {
+          if (got[t] == want[t])
+            continue;
+          first = std::min(first, t);
+          ++differ;
+        }
+        std::printf("%s, %s, width %2u: %zu of %u positions differ",
+                    layers ? "by layer" : "logits",
+                    decode == &plain ? "plain" : "drafting", width, differ,
+                    count);
+        if (first < count) {
+          const auto at = std::ranges::mismatch(got[first], want[first]).in1;
+          std::printf("; first %u (row %zu), entry %td",
+                      prompt + unsigned(first), first % width,
+                      at - got[first].begin());
+        }
+        std::printf("\n");
+      }
+    }
+  }
+}
+
 /// The chain of best scores through a block.
 std::vector<std::int32_t> Chain(std::span<const std::int32_t> candidates,
                                 const float* scores, std::size_t top_k) {
@@ -183,11 +272,13 @@ std::vector<std::int32_t> Chain(std::span<const std::int32_t> candidates,
 
 int main(int argc, char** argv) {
   const std::string_view mode = argc > 3 ? argv[3] : "";
-  if (mode != "bench" && (mode != "reference" || argc < 6)) {
+  if (mode != "bench" && (mode != "exact" || argc < 5) &&
+      (mode != "reference" || argc < 6)) {
     std::fprintf(stderr,
                  "usage: %s MODEL_DIR DRAFT_DIR reference POSITIONS PROMPT...\n"
-                 "       %s MODEL_DIR DRAFT_DIR bench\n",
-                 argv[0], argv[0]);
+                 "       %s MODEL_DIR DRAFT_DIR bench\n"
+                 "       %s MODEL_DIR DRAFT_DIR exact PROMPT...\n",
+                 argv[0], argv[0], argv[0]);
     return 2;
   }
   try {
@@ -206,6 +297,11 @@ int main(int argc, char** argv) {
       throw std::runtime_error(error);
     if (mode == "bench") {
       Bench(*model, *device_draft);
+      return 0;
+    }
+    if (mode == "exact") {
+      for (int p = 4; p < argc; ++p)
+        Exact(*model, *device_draft, Reply(*model, *tokenizer, argv[p]));
       return 0;
     }
     const std::size_t count = std::strtoul(argv[4], nullptr, 10);

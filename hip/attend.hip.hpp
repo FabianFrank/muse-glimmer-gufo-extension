@@ -8,6 +8,7 @@
 namespace gufo::models::muse_glimmer::rocm {
 
 using v8f = float __attribute__((ext_vector_type(8)));
+using v8u = std::uint32_t __attribute__((ext_vector_type(8)));
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
 
 constexpr std::uint32_t kSlices = kHeadDim / 16;
@@ -98,10 +99,30 @@ __device__ __forceinline__ State Attend(const KvView& cache,
       for (std::uint32_t i = 0; i < 4; ++i)
         weights[4 * n + i] = four[i];
     }
+    const std::uint32_t first = tile * kKeyTile;
+    if (first >= from && first + kKeyTile <= to) {
 #pragma unroll
-    for (std::uint32_t d = 0; d < kSlices; ++d)
-      st.values[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-          Load(v + d * 16 * kKeyTile), weights, st.values[d] * decay);
+      for (std::uint32_t d = 0; d < kSlices; ++d)
+        st.values[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            Load(v + d * 16 * kKeyTile), weights, st.values[d] * decay);
+    } else {
+      // Excluded values must not reach the matrix core: a zero weight times a
+      // negative value adds -0, which changes the last bit of its sums.
+      v8u keep;
+#pragma unroll
+      for (std::uint32_t n = 0; n < 8; ++n) {
+        const std::uint32_t key = first + 2 * n;
+        keep[n] = (key >= from && key < to ? 0xFFFFU : 0U) |
+                  (key + 1 >= from && key + 1 < to ? 0xFFFF0000U : 0U);
+      }
+#pragma unroll
+      for (std::uint32_t d = 0; d < kSlices; ++d) {
+        const v16h kept = __builtin_bit_cast(
+            v16h, __builtin_bit_cast(v8u, Load(v + d * 16 * kKeyTile)) & keep);
+        st.values[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            kept, weights, st.values[d] * decay);
+      }
+    }
   }
   return st;
 }
