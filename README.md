@@ -85,7 +85,7 @@ commits after the v0.43.0 tag.
 
 | Gufo | Commit | API | Date | Result |
 | --- | --- | --- | --- | --- |
-| main (v0.43.0-77) | `107c2c2f` | 0.3.122 | 2026-12-20 | Pinned in `flake.nix`. All `muse_glimmer.*` tests and the `chat`, `drafting`, `images` and `cache` serving checks pass; so do `gufo prompt`, `chat` and `bench`. Built with CMake in Gufo's dev shell; `nix build` not run |
+| main (v0.43.0-77) | `107c2c2f` | 0.3.122 | 2026-12-20 | Pinned in `flake.nix`. All `muse_glimmer.*` tests and the `chat`, `drafting`, `images`, `cache` and `errors` serving checks pass; so do `gufo prompt`, `chat` and `bench`. Built with CMake in Gufo's dev shell and with `nix build` |
 | main (v0.43.0-34) | `59699ad02` | 0.3.116 | 2026-12-18 | Measured in [BENCHMARKS.md](docs/models/muse-glimmer-1.5-30b/BENCHMARKS.md) |
 | v0.43.0 | `b4ffa663` | 0.3.111 | 2026-12-17 | Below the API floor. Not tried |
 

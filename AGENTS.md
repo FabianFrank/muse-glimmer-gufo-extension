@@ -58,6 +58,7 @@ reply. These need the released weights:
 | Image prompts | `tools/check_serving.py ... images` |
 | Sessions, prompt cache | `tools/check_serving.py ... cache` |
 | Long contexts | `tools/check_serving.py ... --text TEXT long` |
+| Refused requests, streaming, stop strings | `tools/check_serving.py ... errors` |
 
 Show that a new regression test fails without the fix. INT8 rounding hides most
 small errors, so compare values before they are rounded (E4).
