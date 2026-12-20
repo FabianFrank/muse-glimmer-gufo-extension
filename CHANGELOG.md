@@ -5,8 +5,11 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
-Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs extension API
-0.3.116 or later. No Gufo release has 0.3.116 yet, so build Gufo from main.
+## 0.1.0 (2026-12-20)
+
+First release. Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs
+extension API 0.3.116 or later. No Gufo release has 0.3.116 yet, so build Gufo
+from main.
 
 ### Features
 
