@@ -24,6 +24,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E17 | Multi-row decode attention sharing K/V tiles across up to 8 rows in LDS | depth 32,768: 8-row partials 4.12 → 3.18 ms (-22.8%), 16-row 6.19 → 4.98 ms (-19.5%); bit-exact | retained |
 | E18 | Packed INT4 storage of global layers' KV cache (32-dim groups, 20 B vs 64 B) | global 1-row attention at 32,768: 2.10 → 1.27 ms (-39.5%); 8-row 71.6 → 71.4 ms; KV memory 3.8 → 1.34 GB at 262k; bit-exact | retained |
 | E19 | Copy verified logits into `session.logits` once per step instead of per accepted token | removes up to 15 × 808 KB CPU copies per verify step (~1.5 ms at 16 rows); all 15 `check_serving.py drafting` checks identical | retained |
+| E20 | Drafter: split-K `BrainKernel`, 4-way split `TopCandidates`, fused `Convolve` kernels | draft busy 11.22 → 10.67 ms (-4.9%); ABBA wall 11.60 → 11.25 ms (-3.0%) | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -471,3 +472,27 @@ All 13 `muse_glimmer` tests and all 15 `tools/check_serving.py drafting` checks
 pass with identical plain and drafted replies (code greedy 78.1 tok/s, maths
 sampled 73.7 tok/s, JSON schema 87.3 tok/s, held-out Python 157.6 tok/s,
 held-out extraction 188.3 tok/s).
+
+## E20: drafter split-K `BrainKernel`, split-row `TopCandidates` and fused convolutions
+
+December 20, 2026. Three under-occupied or unfused parts of a single-block draft
+(`hip/draft_layers.hip.cpp`, `hip/drafter.cpp`):
+
+- **`BrainKernel`** launched 13 blocks for the 10 convolution projections (182
+  GB/s) and 2 blocks for the selector (45 GB/s) on 40 CUs. Splitting `K` across
+  blocks when `base_blocks < 40` (4 splits for conv, 16 for selector, with
+  `hipMemsetAsync` + `atomicAdd`) drops the 11 launches from 1.30 to 1.07 ms
+  (-17.7%).
+- **`TopCandidates`** launched 15 blocks over 202,048 logits (0.46 ms). Splitting
+  each row across 4 blocks (`CandidateSplitKernel`, 60 blocks) into idle `gate_`
+  scratch and merging 64 candidates (`CandidateMergeKernel`) drops it to 0.24 ms
+  (-48%).
+- **Fused convolutions:** `ConvolveQuantize` fuses side 0 with
+  `QuantizeActivationRows` (10 launches saved), and `ConvolveResidualNorm` fuses
+  side 1 with the next sublayer's `ResidualNorm` (10 launches saved), dropping
+  those kernels from 0.50 to 0.36 ms (-28%) with 0 scratch spills.
+
+`rocprofv3` draft GPU busy time drops from 11.22 to 10.67 ms (-4.9%). Unprofiled
+ABBA (`muse_glimmer_draft_probe ... trace 2048`): before 11.5 and 11.7 ms (mean
+11.60), after 11.2 and 11.3 ms (mean 11.25, -0.35 ms / -3.0%).
+`muse_glimmer_drafter_test` passes (18 of 18 best chains equal).

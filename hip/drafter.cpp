@@ -114,27 +114,14 @@ void Drafter::Draft(std::span<const Request> requests) {
   }
   const std::uint32_t projected = 2 * kConvTaps * c.ConvGroups();
   const std::uint32_t hidden = c.hidden_size;
-  // h_ = norm(x_ + add), and the sublayer's input from the first side of its
-  // convolution.
-  const auto enter = [&](const float* add, const float* norm,
-                         const DeviceConv& conv) {
-    ResidualNorm(x_, add, norm, c.rms_eps, h_, rows, hidden, stream_);
-    MultiplyBrain(conv.projection, projected, h_, dynamic_, rows, hidden,
-                  stream_);
-    Convolve(conv, 0, dynamic_, h_, y_, rows, hidden, stream_);
-    QuantizeActivationRows(y_, act_, rows, hidden, stream_);
-  };
-  // y_ = the second side over the sublayer's output.
-  const auto leave = [&](const DeviceMatrix& out, const DeviceConv& conv) {
-    ProjectBlocks({{out, h_}}, rows);
-    Convolve(conv, 1, dynamic_, h_, y_, rows, hidden, stream_);
-  };
   EmbedTokens(target_.embedding, tokens_, x_, rows, 0.0F, stream_, false);
-  const float* add = nullptr;
+  ResidualNorm(x_, nullptr, draft_.layers[0].attn_norm, c.rms_eps, h_, rows,
+               hidden, stream_);
   for (std::size_t i = 0; i < draft_.layers.size(); ++i) {
     const DraftLayer& w = draft_.layers[i];
-    enter(add, w.attn_norm, w.attn_conv);
-    add = y_;
+    MultiplyBrain(w.attn_conv.projection, projected, h_, dynamic_, rows, hidden,
+                  stream_);
+    ConvolveQuantize(w.attn_conv, dynamic_, h_, act_, rows, hidden, stream_);
     ProjectBlocks({{w.q, q_}, {w.k, k_}, {w.v, v_}}, rows);
     for (std::uint32_t b = 0; b < blocks; ++b) {
       const std::size_t row = std::size_t{b} * kDraftBlock;
@@ -165,14 +152,21 @@ void Drafter::Draft(std::span<const Request> requests) {
                      stream_);
     }
     QuantizeActivationRows(q_, act_, rows, c.QDim(), stream_);
-    leave(w.o, w.attn_conv);
-    enter(add, w.ffn_norm, w.ffn_conv);
+    ProjectBlocks({{w.o, y_}}, rows);
+    ConvolveResidualNorm(w.attn_conv, dynamic_, y_, x_, w.ffn_norm, c.rms_eps,
+                         h_, rows, hidden, stream_);
+    MultiplyBrain(w.ffn_conv.projection, projected, h_, dynamic_, rows, hidden,
+                  stream_);
+    ConvolveQuantize(w.ffn_conv, dynamic_, h_, act_, rows, hidden, stream_);
     ProjectBlocks({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, rows);
     SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
-    leave(w.ffn_down, w.ffn_conv);
+    ProjectBlocks({{w.ffn_down, y_}}, rows);
+    const float* next_norm = i + 1 < draft_.layers.size()
+                                 ? draft_.layers[i + 1].attn_norm
+                                 : draft_.output_norm;
+    ConvolveResidualNorm(w.ffn_conv, dynamic_, y_, x_, next_norm, c.rms_eps, h_,
+                         rows, hidden, stream_);
   }
-  ResidualNorm(x_, add, draft_.output_norm, c.rms_eps, h_, rows, hidden,
-               stream_);
   // The anchors' rows propose nothing.
   QuantizeActivationRows(h_, act_, rows, hidden, stream_);
   for (std::uint32_t b = 0; b < blocks; ++b) {
@@ -186,7 +180,8 @@ void Drafter::Draft(std::span<const Request> requests) {
              .scale = act_.scale + row},
             kDrafts, stream_);
   }
-  TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_);
+  TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_,
+                gate_);
   ScoreCandidates({.logits = logits_,
                    .candidates = candidates_,
                    .condition = condition_,

@@ -40,6 +40,18 @@ void Convolve(const DeviceConv& conv, std::uint32_t side, const float* dynamic,
               const float* x, float* y, std::uint32_t rows, std::uint32_t cols,
               hipStream_t stream);
 
+/// Side 0 of a DraftConv fused with QuantizeActivationRows.
+void ConvolveQuantize(const DeviceConv& conv, const float* dynamic,
+                      const float* x, const DeviceActivations& out,
+                      std::uint32_t rows, std::uint32_t cols,
+                      hipStream_t stream);
+
+/// Side 1 of a DraftConv added to `x`, then out[r] = rms(x[r]) * gain.
+void ConvolveResidualNorm(const DeviceConv& conv, const float* dynamic,
+                          const float* in, float* x, const float* gain,
+                          float eps, float* out, std::uint32_t rows,
+                          std::uint32_t cols, hipStream_t stream);
+
 /// Attention of one block at `position`: every row sees the block and the
 /// context in the window of its first row.
 struct BlockAttentionArgs {
@@ -53,9 +65,11 @@ struct BlockAttentionArgs {
 void BlockAttention(const BlockAttentionArgs& args, hipStream_t stream);
 
 /// The indices of the kCandidates largest values of each row, best first and
-/// the lowest index first among equals.
+/// the lowest index first among equals. Optional `scratch` (at least
+/// rows * 4 * kCandidates * 8 bytes) enables split-row reduction.
 void TopCandidates(const float* logits, std::int32_t* best, std::uint32_t rows,
-                   std::uint32_t cols, hipStream_t stream);
+                   std::uint32_t cols, hipStream_t stream,
+                   void* scratch = nullptr);
 
 /// scores [rows][kCandidates][kCandidates]: each candidate's logit plus its
 /// transition from each candidate of the row before, or from anchors[block]

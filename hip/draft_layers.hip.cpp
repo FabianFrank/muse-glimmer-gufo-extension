@@ -49,12 +49,14 @@ __device__ __forceinline__ uint2 ToBrain(float4 x) {
                                                                     << 16);
 }
 
-/// One block per group of kRowGroup matrix rows and tile of 16 input rows, a
-/// wave per 16 matrix rows; lanes and elements as in PackedGemv.
+/// One block per group of kRowGroup matrix rows, tile of 16 input rows, and
+/// split-K slice; a wave per 16 matrix rows; lanes and elements as in
+/// PackedGemv.
+template<bool kAtomic>
 __global__ void __launch_bounds__(kThreads)
     BrainKernel(const uint4* __restrict__ matrix, int m,
                 const float4* __restrict__ x, float* __restrict__ y, int rows,
-                int cols) {
+                int cols, int split_k) {
   constexpr int kTile = 16;
   constexpr int kStage = static_cast<int>(kBrainUnit);
   constexpr int kChunks = kStage / 8;  // of a matrix row
@@ -64,12 +66,18 @@ __global__ void __launch_bounds__(kThreads)
   __shared__ uint2 s_x[2][kTile][kParts];
   constexpr int kTall = static_cast<int>(kRowGroup);
   const int groups = (m + kTall - 1) / kTall;
-  const int index = static_cast<int>(blockIdx.x);
+  const int base_blocks = groups * ((rows + kTile - 1) / kTile);
+  const int index = static_cast<int>(blockIdx.x) % base_blocks;
+  const int split = static_cast<int>(blockIdx.x) / base_blocks;
   const int first = index % groups * kTall;
   const int row0 = index / groups * kTile;
   const int tall = min(kTall, m - first);
   const int count = min(kTile, rows - row0);
-  const int stages = cols / kStage;
+  const int total_stages = cols / kStage;
+  const int stage0 = total_stages * split / split_k;
+  const int stage1 = total_stages * (split + 1) / split_k;
+  if (stage0 >= stage1)
+    return;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % 32;
   const int sub = lane % kTile;
@@ -97,22 +105,23 @@ __global__ void __launch_bounds__(kThreads)
       next[c] = from[std::size_t(stage) * tall * kChunks + c];
   };
   v8f sum{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-  fetch(0);
-  fetch_matrix(0);
+  fetch(stage0);
+  fetch_matrix(stage0);
   s_x[0][x_row][bank(x_row, x_part)] = x_next;
-  if (stages > 1)
-    fetch(1);
-  for (int stage = 0; stage < stages; ++stage) {
+  if (stage0 + 1 < stage1)
+    fetch(stage0 + 1);
+  for (int stage = stage0; stage < stage1; ++stage) {
+    const int cur = (stage - stage0) & 1;
     uint4 now[kChunks];
 #pragma unroll
     for (int c = 0; c < kChunks; ++c)
       now[c] = next[c];
-    if (stage + 1 < stages)
+    if (stage + 1 < stage1)
       fetch_matrix(stage + 1);
     __syncthreads();
-    if (stage + 1 < stages)
-      s_x[(stage + 1) % 2][x_row][bank(x_row, x_part)] = x_next;
-    if (stage + 2 < stages)
+    if (stage + 1 < stage1)
+      s_x[cur ^ 1][x_row][bank(x_row, x_part)] = x_next;
+    if (stage + 2 < stage1)
       fetch(stage + 2);
     // Keeps the loads above the products, which then hide their latency.
     __builtin_amdgcn_sched_barrier(0);
@@ -122,7 +131,7 @@ __global__ void __launch_bounds__(kThreads)
       uint2 q[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i)
-        q[i] = s_x[stage % 2][sub][bank(sub, c * 2 + i)];
+        q[i] = s_x[cur][sub][bank(sub, c * 2 + i)];
       v16y left;
       v16y right;
       __builtin_memcpy(&left, a, sizeof(left));
@@ -135,8 +144,13 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int row = tile + 2 * i + half;
-    if (row < tall)
-      y[std::size_t(row0 + sub) * m + first + row] = sum[i];
+    if (row < tall) {
+      float* dst = &y[std::size_t(row0 + sub) * m + first + row];
+      if constexpr (kAtomic)
+        atomicAdd(dst, sum[i]);
+      else
+        *dst = sum[i];
+    }
   }
 }
 
@@ -158,6 +172,82 @@ __global__ void __launch_bounds__(kThreads)
                x[static_cast<std::ptrdiff_t>(i) - cols];
     y[i] = value;
   }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    ConvolveQuantizeKernel(DeviceConv conv, const float* dynamic,
+                           const float* x, DeviceActivations out,
+                           std::uint32_t cols) {
+  constexpr std::uint32_t kGroupsPerWave = kMaxNormColumns / kGroup / kWaves;
+  __shared__ float scratch[kWaves];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t wave = threadIdx.x / kLanes;
+  const std::uint32_t groups = cols / kGroup;
+  const std::uint32_t cgroups = cols / kConvGroup;
+  const std::uint16_t* base = conv.base;  // side 0
+  dynamic += std::size_t{row} * 2 * kConvTaps * cgroups;
+  x += std::size_t{row} * cols;
+  const bool first = row % kDraftBlock == 0;
+  float value[kGroupsPerWave][8];
+  float top = 0.0F;
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+    if (g < groups) {
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        const std::uint32_t col = g * kGroup + lane * 8 + i;
+        const std::uint32_t cg = col / kConvGroup;
+        float v = (dynamic[cg] + Brain(base[col])) * x[col];
+        if (!first)
+          v += (dynamic[cgroups + cg] + Brain(base[cols + col])) *
+               x[static_cast<std::ptrdiff_t>(col) - cols];
+        value[n][i] = v;
+        top = fmaxf(top, fabsf(v));
+      }
+    }
+  }
+  const float scale = ActivationScale(BlockMax(top, scratch));
+  if (threadIdx.x == 0)
+    out.scale[row] = scale;
+#pragma unroll
+  for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+    const std::uint32_t g = wave + n * kWaves;
+    if (g < groups)
+      StoreActivationGroup(value[n], scale, g,
+                           out.codes + std::size_t{row} * (cols / 4),
+                           out.sums + std::size_t{row} * groups);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    ConvolveResidualNormKernel(DeviceConv conv, const float* dynamic,
+                               const float* in, float* x, const float* gain,
+                               float eps, float* out, std::uint32_t cols) {
+  __shared__ float scratch[kWaves];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t cgroups = cols / kConvGroup;
+  const std::uint16_t* base = conv.base + std::size_t{kConvTaps} * cols;
+  dynamic += (std::size_t{row} * 2 + 1) * kConvTaps * cgroups;
+  in += std::size_t{row} * cols;
+  x += std::size_t{row} * cols;
+  out += std::size_t{row} * cols;
+  const bool first = row % kDraftBlock == 0;
+  float squares = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < cols; i += kThreads) {
+    const std::uint32_t cg = i / kConvGroup;
+    float conv_val = (dynamic[cg] + Brain(base[i])) * in[i];
+    if (!first)
+      conv_val += (dynamic[cgroups + cg] + Brain(base[cols + i])) *
+                  in[static_cast<std::ptrdiff_t>(i) - cols];
+    const float value = x[i] + conv_val;
+    x[i] = value;
+    squares = fmaf(value, value, squares);
+  }
+  const float scale = 1.0F / sqrtf(BlockSum(squares, scratch) / cols + eps);
+  for (std::uint32_t i = threadIdx.x; i < cols; i += kThreads)
+    out[i] = x[i] * scale * gain[i];
 }
 
 constexpr std::uint32_t kAttendWaves = 4;
@@ -284,6 +374,115 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+struct CandidatePair {
+  float value;
+  std::uint32_t index;
+};
+
+constexpr std::uint32_t kCandidateSplits = 4;
+
+__global__ void __launch_bounds__(kThreads)
+    CandidateSplitKernel(const float* logits, CandidatePair* partials,
+                         std::uint32_t cols) {
+  __shared__ float tops[kThreads];
+  __shared__ std::uint32_t indices[kThreads];
+  const std::uint32_t id = threadIdx.x;
+  const std::uint32_t row = blockIdx.x / kCandidateSplits;
+  const std::uint32_t split = blockIdx.x % kCandidateSplits;
+  const std::uint32_t begin = cols * split / kCandidateSplits;
+  const std::uint32_t end = cols * (split + 1) / kCandidateSplits;
+  logits += std::size_t{row} * cols;
+  partials += std::size_t{blockIdx.x} * kCandidates;
+  float value[kCandidates];
+  std::uint32_t index[kCandidates];
+#pragma unroll
+  for (std::uint32_t c = 0; c < kCandidates; ++c) {
+    value[c] = -INFINITY;
+    index[c] = 0xFFFFFFFFU;
+  }
+  for (std::uint32_t i = begin + id; i < end; i += kThreads) {
+    float v = logits[i];
+    if (!(v > value[kCandidates - 1]))
+      continue;
+    std::uint32_t at = i;
+#pragma unroll
+    for (std::uint32_t c = 0; c < kCandidates; ++c) {
+      if (v > value[c]) {
+        const float other = value[c];
+        const std::uint32_t other_at = index[c];
+        value[c] = v;
+        index[c] = at;
+        v = other;
+        at = other_at;
+      }
+    }
+  }
+  std::uint32_t used = 0;
+  for (std::uint32_t round = 0; round < kCandidates; ++round) {
+    tops[id] = used < kCandidates ? value[used] : -INFINITY;
+    indices[id] = used < kCandidates ? index[used] : 0xFFFFFFFFU;
+    __syncthreads();
+    for (std::uint32_t step = kThreads / 2; step > 0; step /= 2) {
+      if (id < step) {
+        const float other = tops[id + step];
+        const std::uint32_t other_index = indices[id + step];
+        if (other > tops[id] ||
+            (other == tops[id] && other_index < indices[id])) {
+          tops[id] = other;
+          indices[id] = other_index;
+        }
+      }
+      __syncthreads();
+    }
+    const std::uint32_t winner = indices[0];
+    if (id == 0)
+      partials[round] = {tops[0], winner};
+    if (used < kCandidates && index[used] == winner)
+      ++used;
+    __syncthreads();
+  }
+}
+
+__global__ void __launch_bounds__(kCandidateSplits* kCandidates)
+    CandidateMergeKernel(const CandidatePair* partials, std::int32_t* best,
+                         std::uint32_t cols) {
+  constexpr std::uint32_t kTotal = kCandidateSplits * kCandidates;
+  __shared__ float vals[kTotal];
+  __shared__ std::uint32_t idxs[kTotal];
+  const std::uint32_t id = threadIdx.x;
+  const CandidatePair p = partials[std::size_t{blockIdx.x} * kTotal + id];
+  vals[id] = p.value;
+  idxs[id] = p.index;
+  __syncthreads();
+  best += std::size_t{blockIdx.x} * kCandidates;
+  bool taken = false;
+  for (std::uint32_t round = 0; round < kCandidates; ++round) {
+    __shared__ float tops[kTotal];
+    __shared__ std::uint32_t indices[kTotal];
+    tops[id] = taken ? -INFINITY : vals[id];
+    indices[id] = taken ? 0xFFFFFFFFU : idxs[id];
+    __syncthreads();
+    for (std::uint32_t step = kTotal / 2; step > 0; step /= 2) {
+      if (id < step) {
+        const float other = tops[id + step];
+        const std::uint32_t other_index = indices[id + step];
+        if (other > tops[id] ||
+            (other == tops[id] && other_index < indices[id])) {
+          tops[id] = other;
+          indices[id] = other_index;
+        }
+      }
+      __syncthreads();
+    }
+    const std::uint32_t winner = indices[0];
+    if (id == 0)
+      best[round] = static_cast<std::int32_t>(winner < cols ? winner : 0);
+    if (!taken && idxs[id] == winner)
+      taken = true;
+    __syncthreads();
+  }
+}
+
 /// Thread (previous, next).
 __global__ void __launch_bounds__(kThreads) ScoreKernel(SelectorArgs a) {
   static_assert(kThreads == kCandidates * kCandidates);
@@ -327,12 +526,29 @@ void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
                    hipStream_t stream) {
   if (cols % kBrainUnit != 0)
     throw std::invalid_argument("MultiplyBrain: unsupported width");
-  const std::uint32_t blocks =
+  const std::uint32_t base_blocks =
       (m + kRowGroup - 1) / kRowGroup * ((rows + 15) / 16);
-  BrainKernel<<<blocks, kThreads, 0, stream>>>(
-      reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
-      reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
-      static_cast<int>(cols));
+  const std::uint32_t stages = cols / kBrainUnit;
+  std::uint32_t split_k = 1;
+  if (base_blocks < 40 && stages >= 8) {
+    split_k = std::min(stages / 4, (40 + base_blocks - 1) / base_blocks);
+    if (split_k > 16)
+      split_k = 16;
+  }
+  if (split_k > 1) {
+    if (hipMemsetAsync(y, 0, std::size_t{rows} * m * sizeof(float), stream) !=
+        hipSuccess)
+      throw std::runtime_error("MultiplyBrain: clearing output");
+    BrainKernel<true><<<base_blocks * split_k, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
+        reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
+        static_cast<int>(cols), static_cast<int>(split_k));
+  } else {
+    BrainKernel<false><<<base_blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
+        reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
+        static_cast<int>(cols), 1);
+  }
   CheckLaunch("MultiplyBrain");
 }
 
@@ -344,6 +560,24 @@ void Convolve(const DeviceConv& conv, std::uint32_t side, const float* dynamic,
   CheckLaunch("Convolve");
 }
 
+void ConvolveQuantize(const DeviceConv& conv, const float* dynamic,
+                      const float* x, const DeviceActivations& out,
+                      std::uint32_t rows, std::uint32_t cols,
+                      hipStream_t stream) {
+  ConvolveQuantizeKernel<<<rows, kThreads, 0, stream>>>(conv, dynamic, x, out,
+                                                        cols);
+  CheckLaunch("ConvolveQuantize");
+}
+
+void ConvolveResidualNorm(const DeviceConv& conv, const float* dynamic,
+                          const float* in, float* x, const float* gain,
+                          float eps, float* out, std::uint32_t rows,
+                          std::uint32_t cols, hipStream_t stream) {
+  ConvolveResidualNormKernel<<<rows, kThreads, 0, stream>>>(
+      conv, dynamic, in, x, gain, eps, out, cols);
+  CheckLaunch("ConvolveResidualNorm");
+}
+
 void BlockAttention(const BlockAttentionArgs& args, hipStream_t stream) {
   BlockAttentionKernel<<<args.kv_heads * kDraftBlock * kDraftShare / 16,
                          kAttendWaves * kLanes, 0, stream>>>(args);
@@ -351,7 +585,17 @@ void BlockAttention(const BlockAttentionArgs& args, hipStream_t stream) {
 }
 
 void TopCandidates(const float* logits, std::int32_t* best, std::uint32_t rows,
-                   std::uint32_t cols, hipStream_t stream) {
+                   std::uint32_t cols, hipStream_t stream, void* scratch) {
+  if (scratch != nullptr && cols >= 65536 && rows <= 64) {
+    auto* partials = static_cast<CandidatePair*>(scratch);
+    CandidateSplitKernel<<<rows * kCandidateSplits, kThreads, 0, stream>>>(
+        logits, partials, cols);
+    CheckLaunch("TopCandidates split");
+    CandidateMergeKernel<<<rows, kCandidateSplits * kCandidates, 0, stream>>>(
+        partials, best, cols);
+    CheckLaunch("TopCandidates merge");
+    return;
+  }
   CandidateKernel<<<rows, kThreads, 0, stream>>>(logits, best, cols);
   CheckLaunch("TopCandidates");
 }
