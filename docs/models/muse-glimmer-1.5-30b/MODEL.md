@@ -27,6 +27,9 @@ Meta trained it with the rounding it ships with:
   token.
 - **Keys and values** of the global layers are rounded to 4 bits in groups of
   32. The extension applies the rounding and stores the result as binary16.
+  A nearly constant group, whose values differ by less than about 2.3e-4 of
+  their size, can need an offset beyond binary16. Its scale then widens to the
+  value times 2^-15.
 
 ## Model files
 

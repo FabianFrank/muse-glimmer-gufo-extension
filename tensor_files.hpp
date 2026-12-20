@@ -26,7 +26,8 @@ public:
   [[nodiscard]] const std::uint8_t* Get(
       const std::string& name, safetensors::Dtype dtype,
       std::initializer_list<std::uint64_t> shape) const;
-  /// `name`.weight_packed, .weight_scale and .weight_offset.
+  /// `name`.weight_packed, .weight_scale and .weight_offset. Throws when a
+  /// scale or an offset is infinite or NaN.
   [[nodiscard]] PackedMatrix Packed(const std::string& name, std::uint32_t rows,
                                     std::uint32_t cols) const;
   /// The bfloat16 vector `name`.weight, plus `shift`.

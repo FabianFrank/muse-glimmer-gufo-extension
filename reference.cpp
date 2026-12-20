@@ -279,8 +279,14 @@ void QuantizeKv(std::span<float> row) {
     const auto group = row.subspan(at, kGroup);
     const auto [low, high] = std::ranges::minmax(group);
     const float span = high - low > 0.0F ? high - low : std::fabs(high);
-    const float scale = RoundToHalf(std::max(span / 15.0F, kMinScale));
-    const float offset = RoundToHalf(low / scale);
+    float scale = RoundToHalf(std::max(span / 15.0F, kMinScale));
+    float offset = RoundToHalf(low / scale);
+    if (!std::isfinite(offset)) {
+      // A nearly constant group far from zero: low / scale does not fit in
+      // binary16. Widen the scale until it does.
+      scale = RoundToHalf(std::max(std::fabs(low) * 0x1p-15F, kMinScale));
+      offset = RoundToHalf(low / scale);
+    }
     for (float& value : group) {
       const float code =
           std::clamp(std::nearbyint(value / scale - offset), 0.0F, 15.0F);

@@ -73,14 +73,38 @@ const std::uint8_t* TensorFiles::Get(
   return entry.data;
 }
 
+namespace {
+
+/// Throws when one of `count` binary16 values is infinite or NaN: its exponent
+/// bits are all ones.
+void RequireFinite(const std::string& name, const std::uint8_t* halves,
+                   std::size_t count) {
+  constexpr std::uint16_t kExponent = 0x7C00;
+  unsigned bad = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint16_t bits;
+    std::memcpy(&bits, halves + 2 * i, 2);
+    bad |= (bits & kExponent) == kExponent ? 1U : 0U;
+  }
+  if (bad != 0)
+    throw std::runtime_error("tensor " + name + " has a non-finite value");
+}
+
+}  // namespace
+
 PackedMatrix TensorFiles::Packed(const std::string& name, std::uint32_t rows,
                                  std::uint32_t cols) const {
   const std::uint64_t groups = cols / kGroupSize;
-  return {.rows = rows,
-          .cols = cols,
-          .codes = Get(name + ".weight_packed", Dtype::kU8, {rows, cols / 2}),
-          .scale = Get(name + ".weight_scale", Dtype::kF16, {rows, groups}),
-          .offset = Get(name + ".weight_offset", Dtype::kF16, {rows, groups})};
+  PackedMatrix matrix{
+      .rows = rows,
+      .cols = cols,
+      .codes = Get(name + ".weight_packed", Dtype::kU8, {rows, cols / 2}),
+      .scale = Get(name + ".weight_scale", Dtype::kF16, {rows, groups}),
+      .offset = Get(name + ".weight_offset", Dtype::kF16, {rows, groups})};
+  // A damaged scale or offset would otherwise surface as NaN logits.
+  RequireFinite(name + ".weight_scale", matrix.scale, rows * groups);
+  RequireFinite(name + ".weight_offset", matrix.offset, rows * groups);
+  return matrix;
 }
 
 std::vector<float> TensorFiles::Norm(const std::string& name,

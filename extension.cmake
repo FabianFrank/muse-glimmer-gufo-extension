@@ -40,12 +40,15 @@ gufo_extension_target(
 )
 if(TARGET gufo_muse_glimmer_hip)
   # A projection's rows must round the same at every batch width, so it keeps
-  # strict floating-point semantics.
+  # strict floating-point semantics. The INT8 codes and the KV grid divide, so
+  # the division and the square root are named as correctly rounded: that is
+  # clang's default, and the CPU reference depends on it.
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
     SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp hip/layers.hip.cpp
       hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
       vision/kernels.hip.cpp
     OPTIONS -O3 -fno-fast-math -ffp-contract=off
+      -fhip-fp32-correctly-rounded-divide-sqrt
       -Wno-unused-command-line-argument)
   target_include_directories(gufo_muse_glimmer_hip PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")

@@ -39,6 +39,9 @@ DraftChain WalkLattice(std::span<const std::int32_t> candidates,
     double total = 0.0;
     for (std::size_t i = 0; i < top_k; ++i)
       total += p[i] = std::exp((row[i] - top) / temperature);
+    // A NaN or infinite score has no distribution: end the chain here.
+    if (!std::isfinite(top) || !std::isfinite(total))
+      break;
     std::iota(order.begin(), order.end(), std::size_t{0});
     std::ranges::stable_sort(
         order, [&](std::size_t a, std::size_t b) { return p[a] > p[b]; });
@@ -83,12 +86,16 @@ std::size_t DraftCalibration::Bin(float confidence) {
 }
 
 double DraftCalibration::Estimate(float confidence) const {
+  if (!std::isfinite(confidence))
+    return 0.0;
   const std::size_t b = Bin(confidence);
   return accepted_[b] / seen_[b];
 }
 
 void DraftCalibration::Observe(float confidence, bool accepted) {
   constexpr double kWindow = 1024.0;
+  if (!std::isfinite(confidence))
+    return;
   const std::size_t b = Bin(confidence);
   seen_[b] += 1.0;
   accepted_[b] += accepted ? 1.0 : 0.0;

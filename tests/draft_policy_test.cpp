@@ -1,6 +1,7 @@
 #include "draft_policy.hpp"
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -24,6 +25,54 @@ void TestGreedy() {
   CHECK((chain.tokens == std::vector<std::int32_t>{10, 21}));
   CHECK(std::fabs(chain.confidence[0] - 0.7214F) < 1e-3F);
   CHECK(chain.confidence[1] > 0.99F);
+}
+
+/// A score that is NaN or infinite ends the chain before that position.
+void TestNonFinite() {
+  const auto walk = [](std::vector<float> scores) {
+    return WalkLattice(kCandidates, scores, 2, 3,
+                       sampling::SamplerState({.temperature = 0.0F}));
+  };
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  auto scores = kScores;
+  scores[9] = nan;  // the second position's row after candidate 0
+  const auto one = walk(scores);
+  CHECK((one.tokens == std::vector<std::int32_t>{10}));
+  CHECK(one.confidence.size() == 1 && std::isfinite(one.confidence[0]));
+  scores = kScores;
+  scores[10] = nan;  // not the first score of the row, nor the best
+  CHECK(walk(scores).tokens.size() == 1);
+  scores = kScores;
+  scores[10] = inf;
+  CHECK(walk(scores).tokens.size() == 1);
+  scores = kScores;
+  scores[0] = nan;
+  CHECK(walk(scores).tokens.empty());
+  scores = kScores;
+  scores[1] = inf;
+  CHECK(walk(scores).tokens.empty());
+  scores = kScores;
+  for (std::size_t i = 0; i < 3; ++i)
+    scores[i] = -inf;
+  CHECK(walk(scores).tokens.empty());
+  scores = kScores;
+  scores[2] = -inf;  // a candidate that cannot be drawn is fine
+  scores[11] = -inf;
+  CHECK(walk(scores).tokens.size() == 2);
+
+  // Neither a NaN nor an infinity moves the calibration or its estimates.
+  DraftCalibration calibration(false);
+  const double before = calibration.Estimate(0.995F);
+  for (int i = 0; i < 100; ++i) {
+    calibration.Observe(nan, false);
+    calibration.Observe(inf, false);
+  }
+  CHECK(calibration.Estimate(0.995F) == before);
+  CHECK(calibration.Estimate(nan) == 0.0 && calibration.Estimate(inf) == 0.0);
+  const std::vector<DraftChain> chains{
+      {std::vector<std::int32_t>(3, 1), std::vector<float>(3, nan)}};
+  CHECK(ChooseWidths(chains, calibration, 16).front() == 0);
 }
 
 /// A draft equals the token the sampler draws at its position when the target
@@ -91,6 +140,7 @@ void TestBackoff() {
 
 int main() {
   TestGreedy();
+  TestNonFinite();
   TestCoupled();
   TestWidths();
   TestBackoff();

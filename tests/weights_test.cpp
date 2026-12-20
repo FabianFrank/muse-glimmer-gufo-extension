@@ -51,6 +51,23 @@ void TestActivations() {
   CHECK(kv == exact);
 }
 
+// Within 1e-6 of each other and far from zero, low / scale does not fit in
+// binary16. The widened scale keeps the group within the offset's binary16
+// precision of its inputs, instead of infinite.
+void TestKvNearlyConstant() {
+  for (const float base : {1.0F, -3.0F, 0.01F, 100.0F}) {
+    std::array<float, 32> kv;
+    kv.fill(base);
+    kv[0] += 0x1p-22F;
+    const auto exact = kv;
+    QuantizeKv(kv);
+    for (std::size_t i = 0; i < kv.size(); ++i) {
+      CHECK(std::isfinite(kv[i]));
+      CHECK(std::fabs(kv[i] - exact[i]) <= std::fabs(base) * 0x1p-10F);
+    }
+  }
+}
+
 void TestModel() {
   const test::TinyModel files;
   CHECK(ProbeMuseGlimmer(files.path.string()));
@@ -75,6 +92,42 @@ void TestModel() {
       CHECK(std::fabs(all[i] - prefix[i]) < 1e-5F);
     }
   }
+}
+
+/// Overwrites the first value of the binary16 tensor `name` in the model's one
+/// shard.
+void Poke(const test::TinyModel& files, const std::string& name,
+          std::uint16_t value) {
+  const auto shard = files.path / "model.safetensors";
+  std::fstream file(shard, std::ios::binary | std::ios::in | std::ios::out);
+  std::uint64_t size = 0;
+  file.read(reinterpret_cast<char*>(&size), 8);
+  std::string header(size, '\0');
+  file.read(header.data(), std::streamsize(size));
+  const auto entry = header.find("\"" + name + "\"");
+  CHECK(entry != std::string::npos);
+  const auto begin = std::stoull(
+      header.substr(header.find('[', header.find("data_offsets", entry)) + 1));
+  file.seekp(std::streamoff(8 + size + begin));
+  file.write(reinterpret_cast<const char*>(&value), 2);
+}
+
+void TestNonFiniteParameters() {
+  const std::string up = "model.language_model.layers.2.mlp.up_proj";
+  for (const std::string suffix : {".weight_scale", ".weight_offset"}) {
+    for (const std::uint16_t value : {0x7C00, 0xFC00, 0x7E00}) {  // inf, NaN
+      const test::TinyModel files;
+      Poke(files, up + suffix, value);
+      std::string error;
+      CHECK(!ModelWeights::Open(files.path, &error));
+      CHECK(error.find(up + suffix) != std::string::npos);
+      CHECK(error.find("non-finite") != std::string::npos);
+    }
+  }
+  const test::TinyModel largest;  // 65504 is the largest finite value
+  Poke(largest, up + ".weight_scale", 0x7BFF);
+  std::string error;
+  CHECK(ModelWeights::Open(largest.path, &error));
 }
 
 void TestRejects() {
@@ -102,7 +155,9 @@ void TestRejects() {
 int main() {
   TestDecode();
   TestActivations();
+  TestKvNearlyConstant();
   TestModel();
+  TestNonFiniteParameters();
   TestRejects();
   return 0;
 }

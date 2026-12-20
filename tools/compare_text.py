@@ -76,6 +76,10 @@ def round_kv(x):
     span = torch.where(high - low > 0, high - low, high.abs())
     scale = (span / 15).clamp_min(2**-24).half().float()
     offset = (low / scale).half().float()
+    # A nearly constant group far from zero overflows binary16; widen its scale.
+    wide = (low.abs() * 2**-15).clamp_min(2**-24).half().float()
+    scale = torch.where(offset.isfinite(), scale, wide)
+    offset = (low / scale).half().float()
     codes = (groups / scale - offset).round().clamp(0, 15)
     return ((codes + offset) * scale).flatten(-2)
 

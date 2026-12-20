@@ -20,14 +20,16 @@ struct DraftChain {
 /// candidates. Greedy requests take the best candidate after each other.
 /// Sampled ones draw from the drafter's distribution under the request's
 /// temperature, top-p and min-p, with the uniforms the sampler will use for the
-/// same positions: both then tend to pick the same token.
+/// same positions: both then tend to pick the same token. The chain ends before
+/// a position whose scores are not all finite.
 [[nodiscard]] DraftChain WalkLattice(std::span<const std::int32_t> candidates,
                                      std::span<const float> scores,
                                      std::size_t drafts, std::size_t top_k,
                                      const sampling::SamplerState& sampler);
 
 /// How often drafts of a given confidence are accepted, learned from outcomes
-/// on top of a prior.
+/// on top of a prior. A confidence that is not finite is never observed and
+/// estimates 0.
 class DraftCalibration {
 public:
   explicit DraftCalibration(bool sampled);

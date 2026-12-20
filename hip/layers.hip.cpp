@@ -281,8 +281,12 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
         const float high = WaveMax(c[e]);
         const float low = -WaveMax(-c[e]);
         const float span = high - low > 0.0F ? high - low : fabsf(high);
-        const float scale = RoundToHalf(fmaxf(span / 15.0F, 0x1p-24F));
-        const float offset = RoundToHalf(low / scale);
+        float scale = RoundToHalf(fmaxf(span / 15.0F, 0x1p-24F));
+        float offset = RoundToHalf(low / scale);
+        if (!isfinite(offset)) {  // as in the reference's QuantizeKv
+          scale = RoundToHalf(fmaxf(fabsf(low) * 0x1p-15F, 0x1p-24F));
+          offset = RoundToHalf(low / scale);
+        }
         const float code =
             fminf(fmaxf(rintf(c[e] / scale - offset), 0.0F), 15.0F);
         c[e] = (code + offset) * scale;
