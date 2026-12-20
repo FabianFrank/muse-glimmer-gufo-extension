@@ -89,6 +89,22 @@ commits after the v0.43.0 tag.
 | main (v0.43.0-34) | `59699ad02` | 0.3.116 | 2026-12-18 | Measured in [BENCHMARKS.md](docs/models/muse-glimmer-1.5-30b/BENCHMARKS.md) |
 | v0.43.0 | `b4ffa663` | 0.3.111 | 2026-12-17 | Below the API floor. Not tried |
 
+## Releases
+
+Each release is tagged `vX.Y.Z` with its notes from
+[CHANGELOG.md](CHANGELOG.md) on the
+[releases page](https://github.com/franzmoca/muse-glimmer-gufo-extension/releases).
+Its `flake.lock` pins the Gufo revision it was validated with, so a flake can
+pin a release, and Renovate can raise the tag:
+
+```nix
+inputs.muse-glimmer.url = "github:franzmoca/muse-glimmer-gufo-extension/v0.1.0";
+# packages: muse-glimmer.packages.x86_64-linux.default
+```
+
+Leave out `inputs.muse-glimmer.inputs.gufo.follows`: overriding Gufo builds a
+pair the release was not checked with.
+
 ## Image input
 
 Send images as `image_url` parts with a data URL. The encoder is part of the

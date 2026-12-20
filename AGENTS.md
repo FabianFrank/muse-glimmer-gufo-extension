@@ -87,3 +87,20 @@ or private paths.
 
 - Conventional Commits, scope `muse`.
 - Use `gh` for GitHub operations after checking `gh auth status`.
+
+## Releasing
+
+A release is one `chore(muse): release X.Y.Z` commit on `main` and its tag:
+
+1. Set `version` in `extension.json`, and move `Unreleased` in `CHANGELOG.md` to
+   `## X.Y.Z (YYYY-MM-DD)`, naming the pinned Gufo revision and the extension API
+   it needs.
+2. Run the tests and the serving checks on the build at that pin.
+3. After the commit is on `main`, tag it and push the tag:
+   `git tag -a vX.Y.Z -m X.Y.Z <commit> && git push origin vX.Y.Z`.
+   `.github/workflows/release.yml` checks the tag against `extension.json` and
+   publishes the changelog section as the GitHub release. Don't create the
+   release by hand: the workflow then fails.
+
+Raise the minor version when the Gufo pin or the extension API requirement
+changes, and the patch version for fixes on the same pin.
