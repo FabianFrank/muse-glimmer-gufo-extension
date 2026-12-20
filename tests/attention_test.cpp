@@ -1,8 +1,10 @@
-// Keys outside a row's reach must not change a bit of its attention. Compared
-// before anything rounds the output, which would hide most differences.
+// Keys outside a row's reach, and the batch a row is in, must not change a bit
+// of its attention. Compared before anything rounds the output, which would
+// hide most differences.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +21,7 @@ namespace {
 constexpr std::uint32_t kKvHeads = 2;
 constexpr std::uint32_t kRing = 8;  // tiles
 constexpr std::uint32_t kWindow = 60;
+constexpr rocm::KeySegments kEven{32, 32, 0};
 constexpr std::size_t kHalf =
     std::size_t{kRing} * rocm::kKeyTile * kKvHeads * rocm::kHeadDim;
 
@@ -51,6 +54,65 @@ std::uint16_t Half(float value) {
   return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(value));
 }
 
+/// A row gives the same bits alone and in any batch, also where the segments
+/// change size, and its keys are all read once: one segment over all of them
+/// gives the same values but for rounding.
+void TestBatches(const std::vector<std::uint16_t>& keys,
+                 const std::vector<std::uint16_t>& values,
+                 const std::vector<std::uint16_t>& queries) {
+  constexpr std::uint32_t kPositions = kRing * rocm::kKeyTile;
+  constexpr rocm::KeySegments kSplit{16, 32, 64};
+  constexpr rocm::KeySegments kOne{kPositions, kPositions, 0};
+  static_assert(kSplit.Of(63) == 3 && kSplit.Of(64) == 4 &&
+                kSplit.Of(95) == 4 && kSplit.Of(96) == 5);
+  static_assert(kSplit.Start(4) == 64 && kSplit.Start(5) == 96);
+  constexpr std::size_t kRow =
+      std::size_t{kKvHeads} * rocm::kShare * rocm::kHeadDim;
+  const Device<std::uint16_t> k(keys);
+  const Device<std::uint16_t> v(values);
+  const Device<std::uint16_t> q(queries);
+  const Device<float> gate(std::vector<float>(queries.size(), 0.0F));
+  const Device<float> partials(std::vector<float>(
+      rocm::AttentionPartialFloats(kKvHeads, kPositions, kSplit), 0.0F));
+  for (const std::uint32_t window : {0U, kWindow}) {
+    const auto run = [&](std::uint32_t first, std::uint32_t rows,
+                         const rocm::KeySegments& segments) {
+      const Device<float> out(std::vector<float>(rows * kRow, 0.0F));
+      rocm::Attention({.q = q.data + first * kRow,
+                       .gate = gate.data,
+                       .cache = {.k = k.data, .v = v.data, .ring_tiles = kRing},
+                       .out = out.data,
+                       .partials = partials.data,
+                       .rows = rows,
+                       .kv_heads = kKvHeads,
+                       .first_position = first,
+                       .window = window,
+                       .segments = segments},
+                      nullptr);
+      return out.Read();
+    };
+    std::vector<float> alone;
+    for (std::uint32_t position = 0; position < kPositions; ++position) {
+      const auto row = run(position, 1, kSplit);
+      const auto whole = run(position, 1, kOne);
+      for (std::size_t i = 0; i < kRow; ++i)
+        CHECK(std::fabs(row[i] - whole[i]) < 2e-3F);  // binary16 weights
+      alone.insert(alone.end(), row.begin(), row.end());
+    }
+    for (const std::uint32_t rows : {2U, 5U, 16U}) {
+      for (std::uint32_t first = 0; first + rows <= kPositions; ++first) {
+        const auto batch = run(first, rows, kSplit);
+        const bool same = std::memcmp(batch.data(), &alone[first * kRow],
+                                      batch.size() * sizeof(float)) == 0;
+        if (!same)
+          std::fprintf(stderr, "%u rows at %u, window %u: not as alone\n", rows,
+                       first, window);
+        CHECK(same);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -67,6 +129,10 @@ int main() {
   };
   const auto keys = halves(kHalf, 0.2F);
   const auto values = halves(kHalf, 1.0F);
+  TestBatches(keys, values,
+              halves(std::size_t{kRing} * rocm::kKeyTile * kKvHeads *
+                         rocm::kShare * rocm::kHeadDim,
+                     1.0F));
   const Device<std::uint16_t> k(keys);
   // The last case takes the path of wide passes.
   for (const std::uint32_t rows : {1U, 3U, 5U, 16U, 20U}) {
@@ -76,7 +142,7 @@ int main() {
       const Device<std::uint16_t> q(halves(floats, 1.0F));
       const Device<float> gate(std::vector<float>(floats, 0.0F));
       const Device<float> partials(std::vector<float>(
-          rocm::AttentionPartialFloats(kKvHeads, 128, 32), 0.0F));
+          rocm::AttentionPartialFloats(kKvHeads, 128, kEven), 0.0F));
       const auto run = [&](const std::vector<std::uint16_t>& v_host) {
         const Device<std::uint16_t> v(v_host);
         const Device<float> out(std::vector<float>(floats, 0.0F));
@@ -90,7 +156,7 @@ int main() {
              .kv_heads = kKvHeads,
              .first_position = first,
              .window = kWindow,
-             .segment = 32},
+             .segments = kEven},
             nullptr);
         return out.Read();
       };

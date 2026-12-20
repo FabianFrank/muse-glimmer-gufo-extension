@@ -1,0 +1,16 @@
+== novel.lines: perplexity (lower is better); dNLL = new minus old, +- 95%; KL; same top word
+   8192: old 7.8027 new 7.8303 old-1M 7.8639 prompt 7.8751 | dNLL +0.00353 +- 0.00848 | KL from prompt pass: old 0.0272 new 0.0264 old-1M 0.0272; old-new 0.0215 | top: old=prompt 93.4% new=prompt 93.4% old=new 94.8%
+  32768: old 7.7910 new 7.7767 old-1M 7.7704 prompt 7.7493 | dNLL -0.00185 +- 0.00923 | KL from prompt pass: old 0.0242 new 0.0237 old-1M 0.0243; old-new 0.0241 | top: old=prompt 93.0% new=prompt 92.9% old=new 93.3%
+  65536: old 7.9113 new 7.9203 old-1M 7.8787 prompt 7.8950 | dNLL +0.00114 +- 0.01224 | KL from prompt pass: old 0.0279 new 0.0278 old-1M 0.0276; old-new 0.0261 | top: old=prompt 93.0% new=prompt 92.6% old=new 92.0%
+ 131072: old 7.0362 new 6.9512 old-1M 6.9918 prompt 6.9093 | dNLL -0.01215 +- 0.00869 | KL from prompt pass: old 0.0197 new 0.0196 old-1M 0.0189; old-new 0.0205 | top: old=prompt 93.3% new=prompt 93.5% old=new 92.9%
+ 196608: old 8.2240 new 8.1889 old-1M 8.1380 prompt 8.1341 | dNLL -0.00428 +- 0.01122 | KL from prompt pass: old 0.0234 new 0.0240 old-1M 0.0240; old-new 0.0238 | top: old=prompt 92.8% new=prompt 92.2% old=new 92.7%
+ 247808: old 7.7205 new 7.6940 old-1M 7.7615 prompt 7.7772 | dNLL -0.00344 +- 0.01178 | KL from prompt pass: old 0.0209 new 0.0201 old-1M 0.0204; old-new 0.0202 | top: old=prompt 92.7% new=prompt 93.0% old=new 93.2%
+    all: old 7.7391 new 7.7172 old-1M 7.7256 prompt 7.7133 | dNLL -0.00284 +- 0.00424 | KL from prompt pass: old 0.0239 new 0.0236 old-1M 0.0237; old-new 0.0227 | top: old=prompt 93.0% new=prompt 92.9% old=new 93.1%
+== code.lines: perplexity (lower is better); dNLL = new minus old, +- 95%; KL; same top word
+   8192: old 2.3921 new 2.3946 old-1M 2.4104 prompt 2.4211 | dNLL +0.00103 +- 0.01027 | KL from prompt pass: old 0.0300 new 0.0296 old-1M 0.0295; old-new 0.0253 | top: old=prompt 95.9% new=prompt 96.2% old=new 95.9%
+  32768: old 1.4855 new 1.4820 old-1M 1.4730 prompt 1.4739 | dNLL -0.00236 +- 0.00894 | KL from prompt pass: old 0.0091 new 0.0087 old-1M 0.0077; old-new 0.0124 | top: old=prompt 98.6% new=prompt 98.8% old=new 98.4%
+  65536: old 1.4923 new 1.4934 old-1M 1.4968 prompt 1.4876 | dNLL +0.00075 +- 0.00832 | KL from prompt pass: old 0.0103 new 0.0099 old-1M 0.0108; old-new 0.0114 | top: old=prompt 97.7% new=prompt 97.9% old=new 97.7%
+ 131072: old 1.9974 new 1.9825 old-1M 1.9836 prompt 1.9932 | dNLL -0.00751 +- 0.01389 | KL from prompt pass: old 0.0226 new 0.0258 old-1M 0.0219; old-new 0.0222 | top: old=prompt 95.5% new=prompt 95.3% old=new 96.0%
+ 196608: old 1.4091 new 1.4052 old-1M 1.4071 prompt 1.4020 | dNLL -0.00274 +- 0.00580 | KL from prompt pass: old 0.0095 new 0.0077 old-1M 0.0072; old-new 0.0068 | top: old=prompt 97.9% new=prompt 98.5% old=new 98.4%
+ 247808: old 1.6645 new 1.6594 old-1M 1.6584 prompt 1.6535 | dNLL -0.00306 +- 0.00914 | KL from prompt pass: old 0.0152 new 0.0154 old-1M 0.0139; old-new 0.0135 | top: old=prompt 96.9% new=prompt 96.8% old=new 96.9%
+    all: old 1.7082 new 1.7042 old-1M 1.7054 prompt 1.7045 | dNLL -0.00232 +- 0.00393 | KL from prompt pass: old 0.0161 new 0.0162 old-1M 0.0152; old-new 0.0153 | top: old=prompt 97.1% new=prompt 97.2% old=new 97.2%

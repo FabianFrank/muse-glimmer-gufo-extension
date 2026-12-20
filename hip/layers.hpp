@@ -101,6 +101,32 @@ struct PrepareArgs {
 };
 void PrepareAttention(const PrepareArgs& args, hipStream_t stream);
 
+/// How keys are split into partials: `near` positions each before position
+/// `near_keys`, a multiple of it, and `far` each from there on. `near` and
+/// `far` are multiples of 16. A key's partial depends on its position alone,
+/// so it is the same for every row and batch that reads it.
+struct KeySegments {
+  std::uint32_t near;
+  std::uint32_t far;
+  std::uint32_t near_keys;
+
+  [[nodiscard]] constexpr std::uint32_t Of(std::uint32_t position) const {
+    return position < near_keys
+               ? position / near
+               : near_keys / near + (position - near_keys) / far;
+  }
+  [[nodiscard]] constexpr std::uint32_t Start(std::uint32_t segment) const {
+    const std::uint32_t split = near_keys / near;
+    return segment <= split ? segment * near
+                            : near_keys + (segment - split) * far;
+  }
+};
+/// Short segments give a short context enough waves. Past 8,192 keys there are
+/// enough, and merging more partials costs more than it gains (E14).
+inline constexpr KeySegments kGlobalSegments{256, 1024, 8192};
+/// A window stays short at any position.
+inline constexpr KeySegments kSlidingSegments{256, 256, 0};
+
 /// out[r] [heads * 128] = attention of query row r over the positions
 /// (p - window, p] of the cache (all up to p with window 0), times
 /// sigmoid(gate[r]).
@@ -114,16 +140,17 @@ struct AttentionArgs {
   std::uint32_t kv_heads;
   std::uint32_t first_position;
   std::uint32_t window;
-  /// Positions per partial, a multiple of 16. Partials start at multiples of
-  /// it, so it must not change between calls whose rows should agree.
-  std::uint32_t segment;
+  /// Must not change between calls whose rows should agree.
+  KeySegments segments;
 };
 /// Up to kMaxGemvRows rows split their keys into partials, and a row's result
 /// does not depend on the batch. Longer batches take one pass per row.
 void Attention(const AttentionArgs& args, hipStream_t stream);
+/// Enough for rows that read at most `max_keys` keys, at positions below it or,
+/// with a window, anywhere.
 [[nodiscard]] std::size_t AttentionPartialFloats(std::uint32_t kv_heads,
                                                  std::uint32_t max_keys,
-                                                 std::uint32_t segment);
+                                                 const KeySegments& segments);
 
 }  // namespace gufo::models::muse_glimmer::rocm
 

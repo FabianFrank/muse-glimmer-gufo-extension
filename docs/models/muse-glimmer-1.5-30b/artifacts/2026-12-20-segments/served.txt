@@ -1,0 +1,21 @@
+=== served, old new new old
+old code greedy: prompt 93876 (0 reused), read 561 tok/s, decode 54.6 tok/s, 400 tokens, 328/917 drafts
+old code sampled: prompt 93876 (93876 reused), read 0 tok/s, decode 46.9 tok/s, 400 tokens, 316/1063 drafts
+old prose greedy: prompt 93863 (92160 reused), read 440 tok/s, decode 22.9 tok/s, 348 tokens, 185/976 drafts
+old prose sampled: prompt 93863 (93863 reused), read 0 tok/s, decode 19.9 tok/s, 239 tokens, 112/896 drafts
+new code greedy: prompt 93876 (0 reused), read 555 tok/s, decode 63.0 tok/s, 400 tokens, 333/832 drafts
+new code sampled: prompt 93876 (93876 reused), read 0 tok/s, decode 57.5 tok/s, 400 tokens, 328/1006 drafts
+new prose greedy: prompt 93863 (92160 reused), read 437 tok/s, decode 23.7 tok/s, 266 tokens, 139/778 drafts
+new prose sampled: prompt 93863 (93863 reused), read 0 tok/s, decode 21.8 tok/s, 309 tokens, 150/1107 drafts
+new code greedy: prompt 93876 (0 reused), read 554 tok/s, decode 63.0 tok/s, 400 tokens, 333/832 drafts
+new code sampled: prompt 93876 (93876 reused), read 0 tok/s, decode 57.5 tok/s, 400 tokens, 328/1006 drafts
+new prose greedy: prompt 93863 (92160 reused), read 438 tok/s, decode 23.8 tok/s, 266 tokens, 139/778 drafts
+new prose sampled: prompt 93863 (93863 reused), read 0 tok/s, decode 21.8 tok/s, 309 tokens, 150/1107 drafts
+old code greedy: prompt 93876 (0 reused), read 555 tok/s, decode 54.6 tok/s, 400 tokens, 328/917 drafts
+old code sampled: prompt 93876 (93876 reused), read 0 tok/s, decode 46.8 tok/s, 400 tokens, 316/1063 drafts
+old prose greedy: prompt 93863 (92160 reused), read 439 tok/s, decode 22.8 tok/s, 348 tokens, 185/976 drafts
+old prose sampled: prompt 93863 (93863 reused), read 0 tok/s, decode 19.9 tok/s, 239 tokens, 112/896 drafts
+code greedy: old and new replies differ in wording
+code sampled: old and new replies differ in wording
+prose greedy: old and new replies differ in wording
+prose sampled: old and new replies differ in wording

@@ -33,9 +33,7 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
       draft_(draft),
       max_rows_(max_rows),
       max_logit_rows_(std::min(max_logit_rows, max_rows)),
-      max_context_(max_context),
-      // At most 1024 partials of a row and KV head.
-      segment_(std::max(256U, RoundUp(max_context / 1024, kKeyTile))) {
+      max_context_(max_context) {
   const Config& c = model.config;
   if (max_rows == 0 || max_logit_rows == 0 || max_context == 0)
     throw std::invalid_argument("muse_glimmer: empty executor");
@@ -67,7 +65,12 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
     place(act_.scale, rows);
     place(logits_, std::size_t{max_logit_rows_} * c.vocab_size);
     place(partials_,
-          AttentionPartialFloats(c.num_kv_heads, max_context_, segment_));
+          std::max(AttentionPartialFloats(c.num_kv_heads, max_context_,
+                                          kGlobalSegments),
+                   AttentionPartialFloats(
+                       c.num_kv_heads,
+                       std::min(max_context_, c.sliding_window + kMaxGemvRows),
+                       kSlidingSegments)));
     if (draft_ != nullptr) {
       // They hold the drafter's keys and values afterwards.
       const std::size_t width = std::max(c.hidden_size, draft_->config.KvDim());
@@ -199,7 +202,7 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                .kv_heads = c.num_kv_heads,
                .first_position = run.first_position,
                .window = sliding ? c.sliding_window : 0,
-               .segment = segment_},
+               .segments = sliding ? kSlidingSegments : kGlobalSegments},
               stream_);
     row += run.rows;
   }

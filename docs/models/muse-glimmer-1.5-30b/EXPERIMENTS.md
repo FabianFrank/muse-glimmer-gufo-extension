@@ -18,6 +18,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E11 | Vision: GELU and residual inside the product, grouped weights, head placement by slot | encode 17 to 22% faster | retained |
 | E12 | Drafter attention split over four waves; new draft costs | draft 11.4 ms; code 52.9 → 87.3 tok/s served | retained |
 | E13 | SwiGLU keeping its values; registers of the vision attention | no gain; slower | rejected |
+| E14 | Key segments that follow the position instead of `--context` | 16 rows at 262,000 tokens 130.6 → 108.6 ms; 3% at short depths with a context of 1,048,576 | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -298,3 +299,45 @@ one before the change.
   second read comes from the cache.
 - **The vision attention** spills 27 registers. Loading one tile of keys at a time
   avoids it but took 2.65 ms instead of 2.19.
+
+## E14: segments that follow the position
+
+December 20, 2026. Up to 16 rows split their keys into segments, sum each, and
+merge the sums. The segments had 256 keys, or 1/1024 of `--context` if that was
+more. So a context of 1,048,576 made a short prompt 3% slower, with too few waves
+to fill the GPU, and the default made a long one slower, with up to 1,024 sums to
+merge.
+
+Segments now have 256 keys before position 8,192 and 1,024 from there on, for
+any context. Sliding layers read 2,048 keys and always use 256. Milliseconds per
+forward, 0.1.0 → new, means of two runs in ABBA order
+([output](artifacts/2026-12-20-segments/depths.txt)):
+
+| Context | Depth | 1 row | 16 rows |
+| ---: | ---: | ---: | ---: |
+| 262,144 | 2,048 | 65.9 → 66.0 | 69.2 → 69.3 |
+| 262,144 | 8,192 | 66.3 → 66.3 | 70.7 → 70.7 |
+| 262,144 | 34,816 | 68.5 → 68.1 | 77.7 → 75.0 |
+| 262,144 | 131,072 | 79.0 → 74.7 | 100.4 → 89.8 |
+| 262,144 | 262,000 | 93.0 → 84.0 | 130.6 → 108.6 |
+| 1,048,576 | 2,048 | 68.1 → 66.0 | 71.4 → 69.2 |
+| 1,048,576 | 8,192 | 68.3 → 66.3 | 71.8 → 70.7 |
+| 1,048,576 | 34,816 | 69.4 → 68.1 | 76.2 → 75.0 |
+| 1,048,576 | 131,072 | 75.7 → 74.7 | 90.3 → 89.8 |
+| 1,048,576 | 262,000 | 85.3 → 84.0 | 109.9 → 108.6 |
+| 1,048,576 | 524,288 | 103.9 → 102.4 | 148.5 → 147.0 |
+| 1,048,576 | 1,000,000 | 136.8 → 135.8 | 217.8 → 215.9 |
+
+**The segment must not depend on the batch.** Choosing it by the current depth
+looks simpler, but then a row gets other bits beside later rows than alone, and
+drafting can change a reply. `attention_test` compares every position alone and
+in batches of 2, 5 and 16 across a change of size, and fails if the batch picks
+the size or if a segment loses keys. On the released weights, 320 tokens of two
+replies that cross position 8,192 are bit-identical at every width, with and
+without the drafter ([output](artifacts/2026-12-20-segments/exact.txt)).
+
+**Replies to long prompts change.** Up to position 8,192 a context of 262,144
+gives the bits of 0.1.0. After it the sums are added in another order, and all
+four replies to a prompt of 94,000 tokens were worded differently
+([output](artifacts/2026-12-20-segments/served.txt)). The quality is the same
+within the noise: [QUALITY.md](QUALITY.md#segments-of-010-and-after).
