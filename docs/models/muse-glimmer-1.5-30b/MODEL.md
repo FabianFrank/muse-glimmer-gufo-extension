@@ -32,13 +32,21 @@ Meta trained it with the rounding it ships with:
 
 Both are directories of packed INT4 safetensors, read as they are:
 
-| Directory | Size | Holds |
-| --- | ---: | --- |
-| `Muse-Glimmer-1.5-30B-INT4` | 14.95 GiB | Text model, vision encoder, tokenizer, chat template |
-| `Muse-Glimmer-1.5-30B-INT4-assistant` | 1.63 GiB | DFlash2 drafter, optional |
+| Directory | Revision | Size | Holds |
+| --- | --- | ---: | --- |
+| `Muse-Glimmer-1.5-30B-INT4` | `a40eef96` | 14.95 GiB | Text model, vision encoder, tokenizer, chat template |
+| `Muse-Glimmer-1.5-30B-INT4-assistant` | `1966a87a` | 1.63 GiB | DFlash2 drafter, optional |
 
-Meta's GGUF has the same weights but is not supported: it would be a second
-format for the same numbers.
+The full revisions are in the README's download commands.
+
+Meta's GGUF is not supported, because its weights are not the INT4 files'. Its
+Q4_K export keeps the INT4 codes and scales and re-encodes the offsets. Of 6,688
+sampled target blocks, 635 keep the offset exactly. After rounding to bfloat16,
+96.5% of sampled target weights and 77% of sampled drafter weights are equal.
+The sampling is 16 groups per matrix and covers language weights only, so it
+says nothing about replies or speed. It was made by the
+[muse-legacy extension](https://github.com/mecattaf/muse-legacy-gufo-extension/blob/v0.5.0/docs/QAT.md#L31-L42).
+This extension reads the INT4 files, as Meta trained them.
 
 ## Memory
 

@@ -5,7 +5,8 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
-Built on Gufo v0.43.0 (`59699ad02`); needs extension API 0.3.116 or later.
+Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs extension API
+0.3.116 or later. No Gufo release has 0.3.116 yet, so build Gufo from main.
 
 ### Features
 
@@ -15,6 +16,11 @@ Built on Gufo v0.43.0 (`59699ad02`); needs extension API 0.3.116 or later.
   to eight requests decoding together, and prompt reuse from memory and disk.
 * **drafting:** DFlash2, with the same replies as without.
 * **vision:** image input, with the encoder from the model's directory.
+* **cli:** `gufo prompt` and `gufo chat` run, with `--reasoning-effort` and
+  `--speculative`. On Gufo `59699ad02` the effort option had no effect on
+  `prompt`; it does at `107c2c2f`.
+* **models:** the download commands name the Hugging Face revisions: `a40eef96`
+  for the target and `1966a87a` for the drafter.
 
 ### Performance
 

@@ -34,12 +34,15 @@ Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 | [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | 14.95 GiB | Text model and vision encoder |
 | [Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) | 1.63 GiB | DFlash2 drafter, optional |
 
-Meta's GGUF builds are not supported.
+The download commands below pin the latest revision of each repository on
+December 20, 2026. Meta's GGUF builds are not supported: their weights are not
+equal to these files'
+([measurement](https://github.com/mecattaf/muse-legacy-gufo-extension/blob/v0.5.0/docs/QAT.md#L31-L42), [MODEL.md](docs/models/muse-glimmer-1.5-30b/MODEL.md#model-files)).
 
 ## Quick start
 
 Build Gufo with the extension. The `flake.lock` pins the Gufo revision it was
-validated with:
+validated with (see [Gufo versions](#gufo-versions)):
 
 ```sh
 git clone https://github.com/franzmoca/muse-glimmer-gufo-extension
@@ -57,17 +60,34 @@ cmake --preset release -DGUFO_EXTENSION_DIRS=/path/to/muse-glimmer-gufo-extensio
 cmake --build --preset release --parallel 4
 ```
 
+Check out the Gufo revision in the table below first. A release is too old.
+
 Download the models and serve them with drafting:
 
 ```sh
-hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir muse/INT4
-hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --local-dir muse/assistant
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+  --revision a40eef960bfbb0afd41ced4ba1fc168f46d968bf --local-dir muse/INT4
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --revision 1966a87abdb368b106ae19d1382667ecf6d0b928 --local-dir muse/assistant
 ./result/bin/gufo serve llm --model muse/INT4 \
   --speculative dflash2 --dflash-model muse/assistant
 ```
 
 `--model` is the directory, not a file. Without a drafter, the
 server decodes one token at a time.
+
+## Gufo versions
+
+The extension needs Gufo's extension API 0.3.116 or later. No Gufo release
+provides it yet: v0.43.0 has 0.3.111. Build Gufo from main until the next
+release. Revisions are named as `git describe` gives them: `v0.43.0-77` is 77
+commits after the v0.43.0 tag.
+
+| Gufo | Commit | API | Date | Result |
+| --- | --- | --- | --- | --- |
+| main (v0.43.0-77) | `107c2c2f` | 0.3.122 | 2026-12-20 | Pinned in `flake.nix`. All `muse_glimmer.*` tests and the `chat`, `drafting`, `images` and `cache` serving checks pass; so do `gufo prompt`, `chat` and `bench`. Built with CMake in Gufo's dev shell; `nix build` not run |
+| main (v0.43.0-34) | `59699ad02` | 0.3.116 | 2026-12-18 | Measured in [BENCHMARKS.md](docs/models/muse-glimmer-1.5-30b/BENCHMARKS.md) |
+| v0.43.0 | `b4ffa663` | 0.3.111 | 2026-12-17 | Below the API floor. Not tried |
 
 ## Image input
 

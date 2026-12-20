@@ -1,7 +1,8 @@
 # Muse Glimmer 1.5 30B benchmarks
 
 AMD Ryzen AI MAX+ 395 (Radeon 8060S, `gfx1151`), 128 GB unified memory, Meta's
-INT4 safetensors and INT4 DFlash2 drafter, Gufo `59699ad02`. December 19, 2026,
+INT4 safetensors and INT4 DFlash2 drafter, Gufo main `59699ad02` (v0.43.0-34).
+December 19, 2026,
 one run each unless noted.
 
 ## Drafting, served

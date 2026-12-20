@@ -15,7 +15,5 @@ Open work. None of it has been measured yet.
    ([QUALITY.md](QUALITY.md)).
 4. **[vision] Prefix reuse for a new question about the same image.** Follow-ups
    in a chat reuse the image; the same image in a new chat is encoded again.
-5. **[cli] `gufo prompt` and `gufo chat`.** Only `serve llm` and `bench` have
-   been run.
-6. **[vision] Video.** Gufo's chat messages carry images only, so this starts
+5. **[vision] Video.** Gufo's chat messages carry images only, so this starts
    with a change to upstream Gufo.
