@@ -27,6 +27,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E20 | Drafter: split-K `BrainKernel`, 4-way split `TopCandidates`, fused `Convolve` kernels | draft busy 11.22 → 10.67 ms (-4.9%); ABBA wall 11.60 → 11.25 ms (-3.0%) | retained |
 | E21 | Fuse `MergeKernel` + `QuantizeActivationRows` and pair `FuseDraft` K/V projections | decode dispatches 602 → 548; 16-row forward at depth 2,048: 71.2 → 70.8 ms; bit-exact | retained |
 | E22 | Reduced draft LM head (first 98,304 BPE rows + 256 special rows, no session table) | draft 10.9 → 9.5 ms, but missed tokens hurt net served tok/s (JSON schema 88.1 → 74.1, code sampled 58.4 → 55.7) | rejected |
+| E23 | Deterministic split-K reduction in `BrainKernel` and updated `draft_policy.cpp` costs | removes FP32 `atomicAdd` jitter at same draft latency (11.2 ms trace); `draft_policy` updated to E15–E21 timings | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -536,3 +537,14 @@ and reduced net served throughput on most prompts (`tools/check_serving.py
 drafting`, E21 → E22): code greedy 80.1 → 79.2, code sampled 58.4 → 55.7,
 maths greedy 81.2 → 77.8, maths sampled 74.3 → 71.9, JSON schema 88.1 → 74.1
 tok/s. Rejected; a reduced draft head needs a dynamic per-session token table.
+
+## E23: deterministic split-K `BrainKernel` and updated draft policy costs
+
+December 20, 2026. E20's `BrainKernel` split-K used FP32 `atomicAdd`, whose
+non-deterministic summation order could flip borderline sampled draft draws in
+`WalkLattice`. Each split now writes its partial to idle `gate_` scratch and
+`BrainReduceKernel` sums splits in fixed order `0..split_k - 1`, preserving the
+same draft latency (11.2 ms in `draft_probe ... trace 2048`) with deterministic
+output. `draft_policy.cpp`'s `kForwardMs` and `kDraftMs` (11.4 → 10.9 ms) are
+updated to the ABBA timings measured after E15–E21. `muse_glimmer_drafter_test`
+and `muse_glimmer_draft_policy_test` pass.

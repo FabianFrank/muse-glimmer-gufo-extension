@@ -52,7 +52,7 @@ __device__ __forceinline__ uint2 ToBrain(float4 x) {
 /// One block per group of kRowGroup matrix rows, tile of 16 input rows, and
 /// split-K slice; a wave per 16 matrix rows; lanes and elements as in
 /// PackedGemv.
-template<bool kAtomic>
+template<bool kSplit>
 __global__ void __launch_bounds__(kThreads)
     BrainKernel(const uint4* __restrict__ matrix, int m,
                 const float4* __restrict__ x, float* __restrict__ y, int rows,
@@ -145,13 +145,25 @@ __global__ void __launch_bounds__(kThreads)
   for (int i = 0; i < 8; ++i) {
     const int row = tile + 2 * i + half;
     if (row < tall) {
-      float* dst = &y[std::size_t(row0 + sub) * m + first + row];
-      if constexpr (kAtomic)
-        atomicAdd(dst, sum[i]);
+      const std::size_t idx = std::size_t(row0 + sub) * m + first + row;
+      if constexpr (kSplit)
+        y[std::size_t(split) * rows * m + idx] = sum[i];
       else
-        *dst = sum[i];
+        y[idx] = sum[i];
     }
   }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    BrainReduceKernel(const float* __restrict__ partials, float* __restrict__ y,
+                      std::size_t count, int split_k) {
+  const std::size_t i = std::size_t{blockIdx.x} * kThreads + threadIdx.x;
+  if (i >= count)
+    return;
+  float sum = 0.0F;
+  for (int s = 0; s < split_k; ++s)
+    sum += partials[std::size_t(s) * count + i];
+  y[i] = sum;
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -523,26 +535,29 @@ void ResidualNorm(float* x, const float* add, const float* gain, float eps,
 
 void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
                    float* y, std::uint32_t rows, std::uint32_t cols,
-                   hipStream_t stream) {
+                   hipStream_t stream, float* scratch) {
   if (cols % kBrainUnit != 0)
     throw std::invalid_argument("MultiplyBrain: unsupported width");
   const std::uint32_t base_blocks =
       (m + kRowGroup - 1) / kRowGroup * ((rows + 15) / 16);
   const std::uint32_t stages = cols / kBrainUnit;
   std::uint32_t split_k = 1;
-  if (base_blocks < 40 && stages >= 8) {
+  if (scratch != nullptr && base_blocks < 40 && stages >= 8) {
     split_k = std::min(stages / 4, (40 + base_blocks - 1) / base_blocks);
     if (split_k > 16)
       split_k = 16;
   }
   if (split_k > 1) {
-    if (hipMemsetAsync(y, 0, std::size_t{rows} * m * sizeof(float), stream) !=
-        hipSuccess)
-      throw std::runtime_error("MultiplyBrain: clearing output");
     BrainKernel<true><<<base_blocks * split_k, kThreads, 0, stream>>>(
         reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
-        reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
+        reinterpret_cast<const float4*>(x), scratch, static_cast<int>(rows),
         static_cast<int>(cols), static_cast<int>(split_k));
+    CheckLaunch("MultiplyBrain split");
+    const std::size_t count = std::size_t{rows} * m;
+    const auto blocks =
+        static_cast<std::uint32_t>((count + kThreads - 1) / kThreads);
+    BrainReduceKernel<<<blocks, kThreads, 0, stream>>>(
+        scratch, y, count, static_cast<int>(split_k));
   } else {
     BrainKernel<false><<<base_blocks, kThreads, 0, stream>>>(
         reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),

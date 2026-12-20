@@ -9,11 +9,11 @@ namespace gufo::models::muse_glimmer {
 namespace {
 
 /// Milliseconds of a forward by rows and of a draft block per session, on a
-/// Radeon 8060S at short depth (draft_probe bench).
-constexpr std::array<double, 17> kForwardMs{0.0,  66.9, 67.2, 67.3, 67.6, 67.9,
-                                            68.1, 68.2, 68.4, 68.8, 69.1, 69.2,
-                                            69.4, 70.0, 70.2, 70.0, 70.4};
-constexpr double kDraftMs = 11.4;
+/// Radeon 8060S at short depth (draft_probe bench, after E15-E21).
+constexpr std::array<double, 17> kForwardMs{0.0,  67.0, 67.0, 67.1, 67.3, 67.7,
+                                            67.9, 67.9, 68.1, 68.9, 69.0, 68.9,
+                                            69.1, 69.7, 69.9, 69.7, 70.0};
+constexpr double kDraftMs = 10.9;
 
 double ForwardMs(std::size_t rows) {
   return kForwardMs[std::min(rows, kForwardMs.size() - 1)];
