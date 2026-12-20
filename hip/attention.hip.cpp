@@ -102,23 +102,166 @@ __global__ void __launch_bounds__(kThreads)
     a.out[at + i] = value[i] / sum * Sigmoid(a.gate[at + i]);
 }
 
-/// Task (row, kv head), rows running fastest.
+/// Block (row group of 8, kv head): all 8 waves share each 16-key K/V tile
+/// through double-buffered LDS, reducing global KV reads by 8x during prefill.
 __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
-  const std::uint32_t lane = threadIdx.x % kLanes;
-  const std::uint32_t task = blockIdx.x * kWaves + threadIdx.x / kLanes;
-  if (task >= a.rows * a.kv_heads)
+  constexpr std::uint32_t kKStride =
+      kHeadDim + 8;  // 136 halfs (4 mod 32 banks)
+  constexpr std::uint32_t kVStride =
+      kKeyTile + 8;  // 24 halfs (12 mod 32 banks)
+  __shared__ std::uint16_t s_k[2][kKeyTile][kKStride];
+  __shared__ std::uint16_t s_v[2][kHeadDim][kVStride];
+
+  const std::uint32_t row_blocks = (a.rows + kWaves - 1) / kWaves;
+  const std::uint32_t row0 = (blockIdx.x % row_blocks) * kWaves;
+  const std::uint32_t kv = blockIdx.x / row_blocks;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid / kLanes;
+  const std::uint32_t lane = tid % kLanes;
+  const std::uint32_t sub = lane % 16;
+  const std::uint32_t half = lane / 16;
+  const std::uint32_t row = row0 + wave;
+  const bool live = row < a.rows;
+
+  const std::uint32_t last_row = min(row0 + kWaves - 1, a.rows - 1);
+  const std::uint32_t first_tile =
+      FirstKey(a, a.first_position + row0) / kKeyTile;
+  const std::uint32_t end_tile =
+      (a.first_position + last_row + kKeyTile) / kKeyTile;
+
+  const std::uint32_t position = a.first_position + (live ? row : last_row);
+  const std::uint32_t from = FirstKey(a, position);
+  const std::uint32_t to = position + 1;
+
+  v16h query[kSlices];
+  State st;
+  st.top = -INFINITY;
+  st.sum = 0.0F;
+  const std::uint16_t* q_ptr =
+      a.q + ((std::size_t{live ? row : 0} * a.kv_heads + kv) * kShare + sub) *
+                kHeadDim;
+#pragma unroll
+  for (std::uint32_t d = 0; d < kSlices; ++d) {
+    st.values[d] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+    query[d] = Load(q_ptr + d * 16);
+  }
+
+  // Each of the 256 threads loads one uint4 (8 halfs) of K and one of V.
+  const std::uint32_t k_slot = tid / (kHeadDim / 8);
+  const std::uint32_t k_col = (tid % (kHeadDim / 8)) * 8;
+  const std::uint32_t v_dim = tid / (kKeyTile / 8);
+  const std::uint32_t v_slot = (tid % (kKeyTile / 8)) * 8;
+
+  uint4 k_next, v_next;
+  const auto fetch = [&](std::uint32_t tile) {
+    const std::size_t base =
+        (std::size_t{tile % a.cache.ring_tiles} * a.kv_heads + kv) *
+        kTileValues;
+    k_next = reinterpret_cast<const uint4*>(a.cache.k + base)[tid];
+    v_next = reinterpret_cast<const uint4*>(a.cache.v + base)[tid];
+  };
+  const auto commit = [&](std::uint32_t stage) {
+    *reinterpret_cast<uint4*>(&s_k[stage][k_slot][k_col]) = k_next;
+    *reinterpret_cast<uint4*>(&s_v[stage][v_dim][v_slot]) = v_next;
+  };
+
+  if (first_tile < end_tile) {
+    fetch(first_tile);
+    commit(0);
+    if (first_tile + 1 < end_tile)
+      fetch(first_tile + 1);
+  }
+
+  for (std::uint32_t tile = first_tile; tile < end_tile; ++tile) {
+    const std::uint32_t stage = (tile - first_tile) & 1U;
+    __syncthreads();
+    if (tile + 1 < end_tile)
+      commit(stage ^ 1U);
+    if (tile + 2 < end_tile)
+      fetch(tile + 2);
+    __builtin_amdgcn_sched_barrier(0);
+
+    const std::uint32_t first = tile * kKeyTile;
+    if (!live || first >= to || first + kKeyTile <= from)
+      continue;
+
+    const std::uint16_t* k = s_k[stage][sub];
+    v8f score{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+    for (std::uint32_t d = 0; d < kSlices; ++d)
+      score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(Load(k + d * 16),
+                                                         query[d], score);
+    float top = st.top;
+#pragma unroll
+    for (std::uint32_t l = 0; l < 8; ++l) {
+      const std::uint32_t key = first + 2 * l + half;
+      if (key < from || key >= to)
+        score[l] = -INFINITY;
+      top = fmaxf(top, score[l]);
+    }
+    top = fmaxf(top, __shfl_xor(top, 16, 32));
+    const float decay = __builtin_amdgcn_exp2f(st.top - top);
+    st.top = top;
+    _Float16 mine[8];
+    float sum = 0.0F;
+#pragma unroll
+    for (std::uint32_t l = 0; l < 8; ++l) {
+      const float p = __builtin_amdgcn_exp2f(score[l] - top);
+      sum += p;
+      mine[l] = static_cast<_Float16>(p);
+    }
+    sum += __shfl_xor(sum, 16, 32);
+    st.sum = fmaf(st.sum, decay, sum);
+    v16h weights;
+#pragma unroll
+    for (std::uint32_t n = 0; n < 4; ++n) {
+      std::uint32_t own;
+      __builtin_memcpy(&own, &mine[2 * n], 4);
+      const auto other =
+          static_cast<std::uint32_t>(__shfl_xor(static_cast<int>(own), 16, 32));
+      const std::uint32_t even = half == 0 ? own : other;
+      const std::uint32_t odd = half == 0 ? other : own;
+      const std::uint32_t words[2] = {(even & 0xFFFFU) | (odd << 16),
+                                      (even >> 16) | (odd & 0xFFFF0000U)};
+      _Float16 four[4];
+      __builtin_memcpy(four, words, 8);
+#pragma unroll
+      for (std::uint32_t i = 0; i < 4; ++i)
+        weights[4 * n + i] = four[i];
+    }
+    if (first >= from && first + kKeyTile <= to) {
+#pragma unroll
+      for (std::uint32_t d = 0; d < kSlices; ++d)
+        st.values[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            Load(s_v[stage][d * 16 + sub]), weights, st.values[d] * decay);
+    } else {
+      v8u keep;
+#pragma unroll
+      for (std::uint32_t n = 0; n < 8; ++n) {
+        const std::uint32_t key = first + 2 * n;
+        keep[n] = (key >= from && key < to ? 0xFFFFU : 0U) |
+                  (key + 1 >= from && key + 1 < to ? 0xFFFF0000U : 0U);
+      }
+#pragma unroll
+      for (std::uint32_t d = 0; d < kSlices; ++d) {
+        const v16h kept = __builtin_bit_cast(
+            v16h,
+            __builtin_bit_cast(v8u, Load(s_v[stage][d * 16 + sub])) & keep);
+        st.values[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            kept, weights, st.values[d] * decay);
+      }
+    }
+  }
+
+  if (!live)
     return;
-  const std::uint32_t row = task % a.rows;
-  const std::uint32_t kv = task / a.rows;
-  const std::uint32_t position = a.first_position + row;
-  const State st = AttendRow(a, row, kv, FirstKey(a, position), position + 1);
   const std::size_t base =
-      ((std::size_t{row} * a.kv_heads + kv) * kShare + lane % 16) * kHeadDim;
+      ((std::size_t{row} * a.kv_heads + kv) * kShare + sub) * kHeadDim;
 #pragma unroll
   for (std::uint32_t d = 0; d < kSlices; ++d) {
 #pragma unroll
     for (std::uint32_t l = 0; l < 8; ++l) {
-      const std::size_t at = base + d * 16 + 2 * l + lane / 16;
+      const std::size_t at = base + d * 16 + 2 * l + half;
       a.out[at] = st.values[d][l] / st.sum * Sigmoid(a.gate[at]);
     }
   }
@@ -128,8 +271,8 @@ __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
 
 void Attention(const AttentionArgs& a, hipStream_t stream) {
   if (a.rows > kMaxGemvRows) {
-    WholeKernel<<<(a.rows * a.kv_heads + kWaves - 1) / kWaves, kThreads, 0,
-                  stream>>>(a);
+    const std::uint32_t row_blocks = (a.rows + kWaves - 1) / kWaves;
+    WholeKernel<<<row_blocks * a.kv_heads, kThreads, 0, stream>>>(a);
     CheckLaunch("Attention");
     return;
   }

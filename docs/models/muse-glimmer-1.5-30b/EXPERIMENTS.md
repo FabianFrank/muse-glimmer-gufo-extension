@@ -20,6 +20,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E13 | SwiGLU keeping its values; registers of the vision attention | no gain; slower | rejected |
 | E14 | Key segments that follow the position instead of `--context` | 16 rows at 262,000 tokens 130.6 → 108.6 ms; 3% at short depths with a context of 1,048,576 | retained |
 | E15 | Prefill product: bank-free activation staging, aliased epilogue LDS and unrolled group loop | prefill 2,048 tokens 2,719 → 2,694 ms (-0.9%); LDS 24.6 → 19.5 KB | retained |
+| E16 | Prefill attention sharing K/V tiles across 8 query rows in double-buffered LDS | `WholeKernel` at depth 32,768: 610.6 → 527.0 ms (-13.7%); VGPR 248 → 192 | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -371,3 +372,26 @@ trace 2048`), ABBA order: before 2,701.2 and 2,736.9 ms (mean 2,719.0), after
 2,690.8 and 2,696.6 ms (mean 2,693.7, -25.3 ms / -0.9%). Scratch stays at 0
 bytes; `VGPR` rises from 192 to 224. Hoisting `b[kTokTiles]` outside the row
 loop was slightly slower (11.76 ms on 19,968 × 6,656) and rejected.
+
+## E16: prefill attention sharing K/V tiles in double-buffered LDS
+
+December 20, 2026. `WholeKernel` (`hip/attention.hip.cpp`) previously ran each
+query row independently via `Attend()`, issuing 8× redundant global KV loads per
+workgroup at 248 VGPRs (1 block per CU). Assigning each 8-wave workgroup to
+8 consecutive query rows of one KV head lets all 256 threads cooperatively load
+one 16-key K/V tile (one `uint4` of K and one of V per thread) into
+double-buffered, bank-padded LDS (20,992 bytes, `kKStride = 136`,
+`kVStride = 24`), dropping VGPRs from 248 to 192 (0 scratch) and overlapping KV
+fetches with WMMA.
+
+Kernel trace (`rocprofv3`, `muse_glimmer_draft_probe ... trace`):
+
+| Depth | `WholeKernel` before | `WholeKernel` after |
+| ---: | ---: | ---: |
+| 2,048 | 143.2 ms | 137.1 ms (-4.3%) |
+| 32,768 | 610.6 ms | 527.0 ms (-13.7%) |
+
+Full-model prefill of 2,048 tokens at depth 32,768 in ABBA order against
+pre-E15: 3,242.5 and 3,389.1 ms (mean 3,315.8) → 3,152.9 and 3,293.3 ms (mean
+3,223.1, -92.7 ms / -2.8% combined with E15). `muse_glimmer_attention_test`
+passes.
