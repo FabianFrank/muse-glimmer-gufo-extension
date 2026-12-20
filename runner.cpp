@@ -10,6 +10,7 @@
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <optional>
 #include <set>
@@ -47,6 +48,7 @@ struct ReplyContext final : ext::TextPromptContext {
   bool tools{false};
   TokenId patch{0};
   std::vector<vision::PlacedImage> images;
+  std::vector<std::int32_t> prompt_tokens;
 
   void Place(std::vector<vision::PlacedImage> placed) {
     images = std::move(placed);
@@ -108,6 +110,8 @@ public:
   OutputStream stream;
   ThoughtBudget budget;
   DraftBackoff backoff;
+  std::vector<std::int32_t> history;
+  speculative::PromptLookup<std::int32_t> lookup;
 
 private:
   CacheSlot& slot_;
@@ -171,12 +175,10 @@ public:
     out.capabilities.max_in_pass_checkpoints = kMaxInPassCheckpoints;
     out.capabilities.prefill_rollback = true;
     out.capabilities.supports_vision = vision_ != nullptr;
-    if (engine_->has_drafter()) {
-      out.capabilities.multi_token_decode = true;
-      out.capabilities.batched_multi_token_decode = true;
-      out.capabilities.batched_multi_token_decode_max_width =
-          Engine::kMaxDraftSessions;
-    }
+    out.capabilities.multi_token_decode = true;
+    out.capabilities.batched_multi_token_decode = true;
+    out.capabilities.batched_multi_token_decode_max_width =
+        Engine::kMaxDraftSessions;
     sampling::TextSamplingValues values;  // generation_config.json
     values.temperature = 1.0F;
     values.top_p = 0.95F;
@@ -282,6 +284,7 @@ public:
     reply->tools = !Tools(request).empty();
     reply->in_answer =
         ResolveChatOptions(request.reasoning, reply->tools).answer_directly;
+    reply->prompt_tokens.assign(out.tokens.begin(), out.tokens.end());
     out.context = std::move(reply);
     return out;
   }
@@ -306,6 +309,7 @@ public:
                        : OutputStream();
     s.budget = {};
     s.backoff = {};
+    s.lookup.BeginRequest();
   }
 
   // State.
@@ -331,8 +335,13 @@ public:
   }
   void ReconcileComponentState(ext::TextRunnerState& state,
                                std::size_t position) const override {
-    if (Get(state).session().position != position)
+    auto& s = Get(state);
+    if (s.session().position != position)
       throw std::logic_error("muse_glimmer: restored position differs");
+    if (s.history.size() != position) {
+      s.history.clear();
+      s.lookup.Clear();
+    }
   }
   [[nodiscard]] bool HasDecodeFrontier(
       const ext::TextRunnerState& state) const override {
@@ -393,6 +402,13 @@ public:
     if (!engine_->Prefill(s.session(),
                           EngineTokens(prompt.subspan(offset, rows)), control))
       return {.interrupted = true};
+    if (s.history.size() != offset) {
+      s.history.assign(prompt.begin(),
+                       prompt.begin() + static_cast<std::ptrdiff_t>(offset));
+      s.lookup.Clear();
+    }
+    const auto added = prompt.subspan(offset, rows);
+    s.history.insert(s.history.end(), added.begin(), added.end());
     for (std::size_t i = 0; i < s.image_rows.size(); ++i) {
       if (s.reply->images[i].end() <= offset + rows)
         s.image_rows[i].reset();
@@ -449,7 +465,7 @@ public:
   [[nodiscard]] ext::TextDecodeStep DecodeStep(
       ext::TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!engine_->has_drafter() || max_tokens == 0)
+    if (max_tokens == 0)
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     const ext::TextRunnerDecode decode{
         .state = state, .max_tokens = max_tokens, .sampler = sampler};
@@ -457,8 +473,6 @@ public:
   }
   [[nodiscard]] std::vector<ext::TextDecodeStep> DecodeBatch(
       std::span<const ext::TextRunnerDecode> decodes) const override {
-    if (!engine_->has_drafter())
-      return TextModelRunner::DecodeBatch(decodes);
     std::vector<ext::TextDecodeStep> out;
     while (!decodes.empty()) {
       const auto some = decodes.first(
@@ -610,6 +624,7 @@ private:
 
   /// Follows the thought budget and the output past an evaluated token.
   void Commit(State& state, TokenId token) const {
+    state.history.push_back(static_cast<std::int32_t>(token));
     auto& budget = state.budget;
     const bool thinking = state.stream.InThought();
     (void)Push(state, state.stream, token);
@@ -668,6 +683,8 @@ private:
       std::vector<std::int32_t> tokens;
       DraftChain chain;
       std::size_t drafted{0};
+      std::size_t lookup_start{0};
+      std::size_t lookup_count{0};
     };
     std::vector<ext::TextDecodeStep> steps(decodes.size());
     std::vector<Lane> lanes;
@@ -696,14 +713,63 @@ private:
     if (lanes.empty())
       return steps;
 
-    // Draft.
+    // Prompt lookup first (skips the drafter when a copy matches), then draft.
     std::vector<Lane*> drafting;
     std::vector<Engine::DraftRequest> requests;
+    std::size_t budget_rows = Engine::kMaxVerifyRows - lanes.size();
     for (Lane& lane : lanes) {
       const Session& session = lane.state->session();
-      if (lane.decode->max_tokens > 1 &&
+      const bool can_spec =
+          lane.decode->max_tokens > 1 &&
           session.position + 1 < engine_->options().max_context &&
-          lane.state->backoff.Draft()) {
+          budget_rows > 0;
+      if (!can_spec)
+        continue;
+      const bool sampled = lane.sampler.config().temperature > 0.0F;
+      auto& lookup = lane.state->lookup;
+      auto& history = lane.state->history;
+      if (history.size() != session.position && lane.state->reply &&
+          lane.state->reply->prompt_tokens.size() >= session.position) {
+        history.assign(lane.state->reply->prompt_tokens.begin(),
+                       lane.state->reply->prompt_tokens.begin() +
+                           static_cast<std::ptrdiff_t>(session.position));
+        lookup.Clear();
+      }
+      if (lookup.Step(history.size()) && history.size() == session.position) {
+        lookup.Extend(history, sampled);
+        using Lookup = speculative::PromptLookup<std::int32_t>;
+        const auto is_boundary = [&](std::int32_t tok) {
+          const auto t = static_cast<TokenId>(tok);
+          return t == start_ || t == message_ || t == eom_ || IsStop(t);
+        };
+        const auto match = lookup.Find(
+            history, std::span<const std::int32_t>(lane.tokens),
+            sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch,
+            [&](std::size_t start) {
+              const std::size_t avail = std::min<std::size_t>(
+                  Engine::kMaxDrafts, lookup.IndexedTokens() - start);
+              return std::ranges::none_of(
+                  std::span(history).subspan(start, avail), is_boundary);
+            });
+        if (match.length > 0 && match.start < lookup.IndexedTokens()) {
+          const std::size_t cap = std::min<std::size_t>(
+              {Engine::kMaxDrafts, lane.decode->max_tokens - 1,
+               engine_->options().max_context - session.position - 1,
+               lookup.IndexedTokens() - match.start, budget_rows});
+          if (cap > 0) {
+            lane.lookup_start = match.start;
+            lane.lookup_count = cap;
+            lane.tokens.insert(
+                lane.tokens.end(),
+                history.begin() + static_cast<std::ptrdiff_t>(match.start),
+                history.begin() +
+                    static_cast<std::ptrdiff_t>(match.start + cap));
+            budget_rows -= cap;
+            continue;
+          }
+        }
+      }
+      if (engine_->has_drafter() && lane.state->backoff.Draft()) {
         drafting.push_back(&lane);
         requests.push_back({&lane.state->session(), lane.tokens.front()});
       }
@@ -726,9 +792,8 @@ private:
       const bool sampled = std::ranges::any_of(drafting, [](const Lane* lane) {
         return lane->sampler.config().temperature > 0.0F;
       });
-      const auto widths =
-          ChooseWidths(chains, calibration_[sampled ? 1 : 0],
-                       Engine::kMaxVerifyRows - (lanes.size() - chains.size()));
+      const auto widths = ChooseWidths(chains, calibration_[sampled ? 1 : 0],
+                                       budget_rows + chains.size());
       for (std::size_t i = 0; i < drafting.size(); ++i) {
         Lane& lane = *drafting[i];
         lane.chain = std::move(chains[i]);
@@ -757,6 +822,14 @@ private:
       }
       row += lane.tokens.size();
       const std::size_t kept = lane.step->selections.size();
+      if (lane.lookup_count > 0) {
+        lane.state->lookup.Observe(lane.lookup_start, lane.lookup_count,
+                                   kept - 1);
+        lane.step->draft_rounds = 1;
+        lane.step->draft_tokens = lane.lookup_count;
+        lane.step->draft_accepted_tokens = kept - 1;
+        continue;
+      }
       if (!lane.chain.tokens.empty())
         lane.state->backoff.Observe(kept, drafting.size(), rows);
       if (lane.drafted == 0)

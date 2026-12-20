@@ -28,6 +28,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E21 | Fuse `MergeKernel` + `QuantizeActivationRows` and pair `FuseDraft` K/V projections | decode dispatches 602 → 548; 16-row forward at depth 2,048: 71.2 → 70.8 ms; bit-exact | retained |
 | E22 | Reduced draft LM head (first 98,304 BPE rows + 256 special rows, no session table) | draft 10.9 → 9.5 ms, but missed tokens hurt net served tok/s (JSON schema 88.1 → 74.1, code sampled 58.4 → 55.7) | rejected |
 | E23 | Deterministic split-K reduction in `BrainKernel` and updated `draft_policy.cpp` costs | removes FP32 `atomicAdd` jitter at same draft latency (11.2 ms trace); `draft_policy` updated to E15–E21 timings | retained |
+| E24 | Prompt lookup speculation (`<gufo/ext/prompt_lookup.hpp>`) before DFlash2 | file-edit +8.0% greedy / +12.3% sampled with drafter (+601% / +551% without); C++ refactor +2.8% / +4.8%; all replies identical | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -548,3 +549,30 @@ same draft latency (11.2 ms in `draft_probe ... trace 2048`) with deterministic
 output. `draft_policy.cpp`'s `kForwardMs` and `kDraftMs` (11.4 → 10.9 ms) are
 updated to the ABBA timings measured after E15–E21. `muse_glimmer_drafter_test`
 and `muse_glimmer_draft_policy_test` pass.
+
+## E24: prompt lookup speculation
+
+December 20, 2026. `Runner` (`runner.cpp`) now maintains each session's
+committed token history (including restoring it from `ReplyContext` after a
+100% prompt-cache hit) and queries `gufo::speculative::PromptLookup` before
+invoking DFlash2 (12-token match greedy, 24-token match sampled, rejecting
+copies that cross message-framing tokens). Because 16-row verification costs
+only +1.9 ms over 8-row on Muse Glimmer, both greedy and sampled copies propose
+up to 15 tokens (capping sampled copies to 7 regressed file-edit with DFlash2
+from 192.5 to 118.7 tok/s). Prompt lookup also enables multi-token decode when
+no drafter is loaded.
+
+File-edit workload (renaming `DraftCalibration` in `draft_policy.hpp`, 663
+tokens, `main` → E24, all replies identical):
+
+| Mode | Without drafter | With DFlash2 |
+| --- | ---: | ---: |
+| Greedy | 14.8 → 103.7 tok/s (+601%) | 144.2 → 155.8 tok/s (+8.0%) |
+| Sampled (temp 0.8, seed 1) | 15.2 → 98.7 tok/s (+551%) | 192.5 → 216.2 tok/s (+12.3%) |
+
+Realistic mixed-prompt suite with DFlash2 (`main` → E24, 408–450 tokens, all
+10/10 replies identical): C++ refactoring +2.8% greedy (56.4 → 58.0) / +4.8%
+sampled (50.9 → 53.3), novel C++ code +3.1% greedy (48.0 → 49.5) / +0.2%
+sampled (49.3 → 49.4), RAG QA / JSON extraction / technical explanation within
+±0.5–1.7%. All 13 `muse_glimmer` tests and all 20 `check_serving.py drafting
+cache` checks pass.
