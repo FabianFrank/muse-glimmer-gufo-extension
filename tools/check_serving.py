@@ -258,9 +258,19 @@ def chat(args):
         check("answer from tool results", "18" in r["text"], r)
         r = server.ask("Hello!", tools=tools, tool_choice="required", **low)
         check("required tool call", len(r["calls"]) > 0, r)
-        r = server.ask("Give me a fictional person.", response_format=schema(
-            {"name": {"type": "string"}, "age": {"type": "integer"}}), **low)
+        person = "Give me a fictional person."
+        fields = schema({"name": {"type": "string"},
+                         "age": {"type": "integer"}})
+        r = server.ask(person, response_format=fields, **low)
         check("JSON schema", json.loads(r["text"]).keys() == {"name", "age"}, r)
+        # The template's line about the schema is 62 tokens for this one,
+        # counted with tokenizers on the template's own text. It replaces Gufo's
+        # own instruction with the schema, so nothing else is added.
+        plain = server.ask(person, max_tokens=1, **low)
+        shaped = server.ask(person, max_tokens=1, response_format=fields, **low)
+        plain, shaped = (r["usage"]["prompt_tokens"] for r in (plain, shaped))
+        check(f"JSON schema in the prompt: {shaped - plain} tokens more",
+              shaped - plain == 62, (plain, shaped))
         r = server.ask("How many primes are below 60? Think carefully.",
                        thinking_budget_tokens=20)
         used = r["usage"]["completion_tokens_details"]["reasoning_tokens"]

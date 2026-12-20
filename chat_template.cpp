@@ -165,6 +165,11 @@ std::string SystemMessage(std::string instructions,
     out += "\n\n" + instructions;
   if (!tools.empty())
     out += "\n\n" + ToolDefinitions(tools);
+  if (!options.response_schema.empty())
+    out +=
+        "\n\nIn your final response to the user's latest message the "
+        "output must adhere to the following json schema: " +
+        Escape(options.response_schema);
   std::string lower = instructions;
   std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
     return static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
@@ -209,6 +214,22 @@ std::string ToolName(std::span<const ext::ChatMessage> messages,
 
 }  // namespace
 
+std::string ResponseSchema(std::string_view response_format_json,
+                           bool responses) {
+  if (response_format_json.empty())
+    return {};
+  const json::Value format = json::parse(response_format_json);
+  if (format.member_str("type") != "json_schema")
+    return {};
+  // Chat Completions nests the schema in "json_schema"; the Responses API's
+  // text.format does not.
+  const json::Value* specification =
+      responses ? &format : format.find("json_schema");
+  const json::Value* schema =
+      specification ? specification->find("schema") : nullptr;
+  return schema && schema->is_object() ? schema->tojson(kAsParsed) : "";
+}
+
 ChatOptions ResolveChatOptions(const ReasoningOptions& reasoning,
                                bool has_tools) {
   ChatOptions out;
@@ -241,7 +262,12 @@ RenderedPrompt RenderChat(std::span<const ext::ChatMessage> messages,
   const auto all = messages;
   std::string instructions;
   if (!messages.empty() && IsInstruction(messages.front())) {
-    instructions = Content(messages.front());
+    ext::ChatMessage first = messages.front();
+    // Gufo's own instruction with the schema, which the template's line
+    // replaces.
+    if (!options.response_schema.empty())
+      first.framing_suffix.clear();
+    instructions = Content(first);
     messages = messages.subspan(1);
   }
   RenderedPrompt out;

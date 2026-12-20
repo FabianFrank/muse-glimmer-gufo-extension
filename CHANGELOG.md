@@ -22,6 +22,13 @@ Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs extension API
 * **models:** the download commands name the Hugging Face revisions: `a40eef96`
   for the target and `1966a87a` for the drafter.
 
+### Fixes
+
+* **serving:** a request with a JSON schema now carries the chat template's
+  line about the schema in the system message, in place of Gufo's own
+  instruction. This changes the prompt, and so the reply, of such requests;
+  others are unaffected.
+
 ### Performance
 
 * **drafting:** a draft takes 11 ms instead of 27, and checking 16 tokens 70 ms

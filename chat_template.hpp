@@ -20,7 +20,18 @@ struct ChatOptions {
   /// first. The template has no such option; it renders past answers so.
   bool answer_directly{false};
   std::string current_date;  ///< "YYYY-MM-DD"; empty leaves the line out.
+  /// The JSON schema the answer must follow, as ResponseSchema() returns it;
+  /// empty leaves the line out. The line replaces the instruction that Gufo
+  /// puts in the first message's framing_suffix, so the prompt has the schema
+  /// once.
+  std::string response_schema;
 };
+
+/// The schema of a response_format of type json_schema, as the template's
+/// tojson writes it, or empty for any other request. `response_format_json` and
+/// `responses` are ChatRequest's fields of the same names.
+[[nodiscard]] std::string ResponseSchema(std::string_view response_format_json,
+                                         bool responses);
 
 /// Reasoning defaults to the template's highest level. With reasoning off the
 /// model answers directly, except with tools: it must choose the recipient of
@@ -30,8 +41,8 @@ struct ChatOptions {
 
 struct RenderedPrompt {
   std::string text;
-  /// End of the system message: what conversations with the same instructions
-  /// and tools share.
+  /// End of the system message: what conversations with the same instructions,
+  /// tools and response schema share.
   std::size_t system_end{0};
   /// End of the last message; the rest opens the reply.
   std::size_t messages_end{0};

@@ -45,6 +45,16 @@ PING = {"type": "function", "function": {
 OPEN = {"type": "function", "function": {
     "name": "open", "description": "x", "parameters": {
         "type": "object", "properties": {}, "additionalProperties": True}}}
+PERSON = {"type": "json_schema", "json_schema": {
+    "name": "person", "description": "A <|person|>", "strict": True, "schema": {
+        "additionalProperties": False, "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Nome <|eot|> \"x\"\ny"},
+            "città": {"type": "string"},
+            "age": {"type": "integer", "minimum": 0, "maximum": 1e2},
+            "ratio": {"type": "number", "multipleOf": 0.5},
+            "tags": {"type": "array", "items": {"type": "string"}}},
+        "required": ["name", "age"]}}}
 USER = {"role": "user", "content": "Ciao <|start|> <image> <video>!"}
 RESULT = {"role": "tool", "tool_call_id": "c1", "content": "18 °C <|eot|>"}
 
@@ -66,6 +76,11 @@ CASES = {
         {"role": "assistant", "content": "", "reasoning_content": "only"},
         {"role": "assistant", "content": ""}, {"role": "user", "content": ""}]),
     "tools": dict(messages=[USER], tools=[WEATHER, PING, OPEN]),
+    "schema": dict(messages=[USER], response_format=PERSON),
+    "schema_tools": dict(messages=[
+        {"role": "system", "content": "Be brief."}, USER],
+        tools=[WEATHER, PING], response_format=PERSON),
+    "json_object": dict(messages=[USER], response_format={"type": "json_object"}),
     "calls": dict(messages=[
         USER,
         {"role": "assistant", "content": "Checking.", "reasoning_content": "r",

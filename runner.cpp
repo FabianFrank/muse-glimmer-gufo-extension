@@ -531,6 +531,8 @@ private:
     const auto tools = Tools(request);
     auto options = ResolveChatOptions(request.reasoning, !tools.empty());
     options.current_date = Today();
+    options.response_schema = ResponseSchema(request.response_format_json,
+                                             request.response_format_responses);
     return RenderChat(request.messages, tools, options);
   }
   struct Prompt {
