@@ -19,6 +19,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E12 | Drafter attention split over four waves; new draft costs | draft 11.4 ms; code 52.9 → 87.3 tok/s served | retained |
 | E13 | SwiGLU keeping its values; registers of the vision attention | no gain; slower | rejected |
 | E14 | Key segments that follow the position instead of `--context` | 16 rows at 262,000 tokens 130.6 → 108.6 ms; 3% at short depths with a context of 1,048,576 | retained |
+| E15 | Prefill product: bank-free activation staging, aliased epilogue LDS and unrolled group loop | prefill 2,048 tokens 2,719 → 2,694 ms (-0.9%); LDS 24.6 → 19.5 KB | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -341,3 +342,32 @@ gives the bits of 0.1.0. After it the sums are added in another order, and all
 four replies to a prompt of 94,000 tokens were worded differently
 ([output](artifacts/2026-12-20-segments/served.txt)). The quality is the same
 within the noise: [QUALITY.md](QUALITY.md#segments-of-010-and-after).
+
+## E15: prefill product LDS layout and unrolled group loop
+
+December 20, 2026. In `PackedGemm` (`hip/packed_gemm.hip.cpp`), `s_acts[2][128][2]`
+of `uint4` had a 32-byte (8-bank) stride per token; with `c ^ (token & 1)`,
+every fourth token collided on the same four LDS banks while half the banks went
+unused. Padding each token to three `uint4`s (12 banks) spreads 16 consecutive
+tokens across all 32 banks, aliasing `s_out` with the staging buffers via a
+union lowers LDS from 24,576 to 19,456 bytes, and structuring the loop by
+256-column group with an unrolled 8-stage inner loop removes the per-stage
+modulo branches.
+
+`muse_glimmer_projection_test bench-prefill` at `sweep = 2`, ABBA order (mean of
+two runs):
+
+| Shape | Before | After |
+| --- | ---: | ---: |
+| 19,968 × 6,656 | 11.72 ms (46.5 TFLOP/s) | 11.60 ms (46.9 TFLOP/s) |
+| 6,656 × 19,968 | 11.66 ms (46.7 TFLOP/s) | 11.49 ms (47.4 TFLOP/s) |
+| 4,096 × 6,656 | 2.50 ms (44.8 TFLOP/s) | 2.43 ms (46.0 TFLOP/s) |
+| 6,656 × 4,096 | 2.64 ms (42.3 TFLOP/s) | 2.71 ms (41.3 TFLOP/s) |
+| 256 × 6,656 | 0.21 ms (33.8 TFLOP/s) | 0.20 ms (34.6 TFLOP/s) |
+| Model sum (52 layers) | 2,243 ms | 2,218 ms |
+
+Full-model prefill of 2,048 tokens at depth 2,048 (`muse_glimmer_draft_probe ...
+trace 2048`), ABBA order: before 2,701.2 and 2,736.9 ms (mean 2,719.0), after
+2,690.8 and 2,696.6 ms (mean 2,693.7, -25.3 ms / -0.9%). Scratch stays at 0
+bytes; `VGPR` rises from 192 to 224. Hoisting `b[kTokTiles]` outside the row
+loop was slightly slower (11.76 ms on 19,968 × 6,656) and rejected.
