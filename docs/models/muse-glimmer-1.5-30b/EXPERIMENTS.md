@@ -21,6 +21,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E14 | Key segments that follow the position instead of `--context` | 16 rows at 262,000 tokens 130.6 → 108.6 ms; 3% at short depths with a context of 1,048,576 | retained |
 | E15 | Prefill product: bank-free activation staging, aliased epilogue LDS and unrolled group loop | prefill 2,048 tokens 2,719 → 2,694 ms (-0.9%); LDS 24.6 → 19.5 KB | retained |
 | E16 | Prefill attention sharing K/V tiles across 8 query rows in double-buffered LDS | `WholeKernel` at depth 32,768: 610.6 → 527.0 ms (-13.7%); VGPR 248 → 192 | retained |
+| E17 | Multi-row decode attention sharing K/V tiles across up to 8 rows in LDS | depth 32,768: 8-row partials 4.12 → 3.18 ms (-22.8%), 16-row 6.19 → 4.98 ms (-19.5%); bit-exact | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -395,3 +396,27 @@ Full-model prefill of 2,048 tokens at depth 32,768 in ABBA order against
 pre-E15: 3,242.5 and 3,389.1 ms (mean 3,315.8) → 3,152.9 and 3,293.3 ms (mean
 3,223.1, -92.7 ms / -2.8% combined with E15). `muse_glimmer_attention_test`
 passes.
+
+## E17: multi-row decode attention sharing K/V tiles in LDS
+
+December 20, 2026. For 2 to 16 rows (speculative verification and batched
+decode), `PartialKernel` assigned one wave per `(row, kv_head, segment)` at 256
+VGPRs (1 block per CU), reading the KV cache ~2.4× at 16 rows. `PartialSharedKernel`
+(`hip/attention.hip.cpp`) assigns each 8-wave workgroup to up to 8 rows of one
+`(kv_head, segment)`, loading each 16-key K/V tile once into double-buffered
+LDS via the shared `AttendTile` helper (192 VGPRs, 0 scratch). Single-row
+forwards keep `PartialKernel`.
+
+`rocprofv3` kernel trace at depth 32,768 (`muse_glimmer_draft_probe ... trace
+32768`):
+
+| Rows | Partials before | Partials after | Forward before | Forward after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.91 ms | 2.92 ms | 69.4 ms | 69.4 ms |
+| 8 | 4.12 ms | 3.18 ms (-22.8%) | 72.5 ms | 71.6 ms |
+| 16 | 6.19 ms | 4.98 ms (-19.5%) | 76.6 ms | 75.4 ms |
+
+Bit-exactness: `muse_glimmer_attention_test` passes, and
+`muse_glimmer_draft_probe ... exact` reports 0 of 310 positions differing in
+logits and per-layer residuals at widths 1, 2, 5, 13 and 16, plain and
+drafting.
