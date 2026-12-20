@@ -16,6 +16,31 @@ __global__ void __launch_bounds__(kThreads)
   const KvView view = s.layers[layer];
   const std::size_t tile =
       std::size_t{position / kKeyTile % view.ring_tiles} * s.kv_heads;
+  if (view.packed) {
+    // Per head: 16 uint32_t codes + 4 uint32_t meta = 20 uint32_t, for K and V.
+    constexpr std::uint32_t kCodesPerHead = kHeadDim / 8;               // 16
+    constexpr std::uint32_t kWordsPerHead = kCodesPerHead + kKvGroups;  // 20
+    const std::uint32_t words = 2 * s.kv_heads * kWordsPerHead;
+    std::uint32_t* const line = rows + std::size_t{blockIdx.x} * words;
+    for (std::uint32_t w = threadIdx.x; w < words; w += kThreads) {
+      const std::uint32_t h = w / kWordsPerHead;
+      const std::uint32_t off = w % kWordsPerHead;
+      const bool value = h >= s.kv_heads;
+      const std::uint32_t head = value ? h - s.kv_heads : h;
+      const std::size_t slot_base = (tile + head) * kKeyTile + slot;
+      std::uint32_t* ptr =
+          off < kCodesPerHead
+              ? reinterpret_cast<std::uint32_t*>(value ? view.v : view.k) +
+                    slot_base * kCodesPerHead + off
+              : (value ? view.v_meta : view.k_meta) + slot_base * kKvGroups +
+                    (off - kCodesPerHead);
+      if constexpr (kLoad)
+        *ptr = line[w];
+      else
+        line[w] = *ptr;
+    }
+    return;
+  }
   const std::uint32_t pairs = s.kv_heads * kHeadDim;  // keys and values
   std::uint32_t* const line = rows + std::size_t{blockIdx.x} * pairs;
   for (std::uint32_t p = threadIdx.x; p < pairs; p += kThreads) {

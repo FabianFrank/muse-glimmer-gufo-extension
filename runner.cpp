@@ -32,7 +32,7 @@ namespace {
 
 using Token = ext::TextRunnerToken;
 
-constexpr std::string_view kStateAbi = "muse-glimmer-session-v1";
+constexpr std::string_view kStateAbi = "muse-glimmer-session-v2";
 /// Context when none is asked for. The model takes 1,048,576 tokens, whose
 /// keys and values take 14 GB per session.
 constexpr std::uint32_t kDefaultContext = 262144;

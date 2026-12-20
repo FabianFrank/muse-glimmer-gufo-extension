@@ -287,10 +287,34 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
           scale = RoundToHalf(fmaxf(fabsf(low) * 0x1p-15F, 0x1p-24F));
           offset = RoundToHalf(low / scale);
         }
-        const float code =
-            fminf(fmaxf(rintf(c[e] / scale - offset), 0.0F), 15.0F);
-        c[e] = (code + offset) * scale;
+        const std::uint32_t code = static_cast<std::uint32_t>(
+            fminf(fmaxf(rintf(c[e] / scale - offset), 0.0F), 15.0F));
+        if (a.cache.packed) {
+          std::uint32_t word = code << (4U * (lane & 7U));
+          word |= __shfl_xor(word, 1, 32);
+          word |= __shfl_xor(word, 2, 32);
+          word |= __shfl_xor(word, 4, 32);
+          const std::size_t g_idx =
+              ((tile * a.kv_heads + head) * kKeyTile + slot) * kKvGroups + e;
+          if ((lane & 7U) == 0U) {
+            auto* out_codes = reinterpret_cast<std::uint32_t*>(
+                value_job ? a.cache.v : a.cache.k);
+            out_codes[g_idx * 4 + (lane >> 3U)] = word;
+          }
+          if (lane == 0U) {
+            const std::uint16_t s_bits =
+                __builtin_bit_cast(std::uint16_t, __float2half(scale));
+            const std::uint16_t o_bits =
+                __builtin_bit_cast(std::uint16_t, __float2half(offset));
+            (value_job ? a.cache.v_meta : a.cache.k_meta)[g_idx] =
+                std::uint32_t{s_bits} | (std::uint32_t{o_bits} << 16U);
+          }
+        } else {
+          c[e] = (static_cast<float>(code) + offset) * scale;
+        }
       }
+      if (a.cache.packed)
+        continue;
     }
     const std::size_t base = (tile * a.kv_heads + head) * kKeyTile * kHeadDim;
     auto* out = reinterpret_cast<__half*>(value_job ? a.cache.v : a.cache.k);

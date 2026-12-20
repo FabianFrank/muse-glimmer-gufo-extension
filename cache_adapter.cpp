@@ -151,14 +151,17 @@ CacheAdapter::CacheAdapter(std::shared_ptr<Engine> engine,
       std::ranges::count_if(c.sliding, [](auto flag) { return flag != 0; }));
   const std::size_t global = c.num_layers - sliding;
   const std::size_t row = std::size_t{2} * c.KvDim() * sizeof(std::uint16_t);
+  const std::size_t packed_row =
+      std::size_t{2} * c.num_kv_heads *
+      (rocm::kHeadDim / 2 + rocm::kKvGroups * sizeof(std::uint32_t));
   if (identity_.empty() || sliding == 0 || global == 0 ||
       std::max(sliding, global) > rocm::kMaxStateLayers)
     throw std::invalid_argument("muse_glimmer: unsupported cache layout");
   components_ = {
       {.id = kGlobal,
-       .layout_version = 1,
+       .layout_version = 2,
        .kind = ComponentKind::kAppendRows,
-       .row_bytes = global * row,
+       .row_bytes = global * packed_row,
        .rows_per_chunk = kGlobalChunk},
       {.id = kSliding,
        .layout_version = 1,

@@ -32,6 +32,108 @@ __device__ __forceinline__ float Sigmoid(float x) {
 constexpr std::uint32_t kKStride = kHeadDim + 8;  // 136 halfs (4 mod 32 banks)
 constexpr std::uint32_t kVStride = kKeyTile + 8;  // 24 halfs (12 mod 32 banks)
 
+using v4u = std::uint32_t __attribute__((ext_vector_type(4)));
+
+/// Double-buffered loader of one 16-key tile of K and V into LDS.
+template<bool kPacked>
+struct TileLoader;
+
+template<>
+struct TileLoader<false> {
+  const std::uint16_t* k_base;
+  const std::uint16_t* v_base;
+  std::uint32_t ring_tiles, kv_heads, kv, tid;
+  v4u k_next, v_next;
+
+  __device__ __forceinline__ TileLoader(const KvView& c, std::uint32_t kvh,
+                                        std::uint32_t h, std::uint32_t t)
+      : k_base(c.k),
+        v_base(c.v),
+        ring_tiles(c.ring_tiles),
+        kv_heads(kvh),
+        kv(h),
+        tid(t) {}
+
+  __device__ __forceinline__ void Fetch(std::uint32_t tile) {
+    const std::size_t base =
+        (std::size_t{tile % ring_tiles} * kv_heads + kv) * kTileValues;
+    k_next = reinterpret_cast<const v4u*>(k_base + base)[tid];
+    v_next = reinterpret_cast<const v4u*>(v_base + base)[tid];
+  }
+  __device__ __forceinline__ void Commit(
+      std::uint16_t (&s_k)[kKeyTile][kKStride],
+      std::uint16_t (&s_v)[kHeadDim][kVStride]) const {
+    const std::uint32_t k_slot = tid / (kHeadDim / 8);
+    const std::uint32_t k_col = (tid % (kHeadDim / 8)) * 8;
+    const std::uint32_t v_dim = tid / (kKeyTile / 8);
+    const std::uint32_t v_slot = (tid % (kKeyTile / 8)) * 8;
+    *reinterpret_cast<v4u*>(&s_k[k_slot][k_col]) = k_next;
+    *reinterpret_cast<v4u*>(&s_v[v_dim][v_slot]) = v_next;
+  }
+};
+
+template<>
+struct TileLoader<true> {
+  const std::uint32_t* k_codes;
+  const std::uint32_t* v_codes;
+  const std::uint32_t* k_meta_ptr;
+  const std::uint32_t* v_meta_ptr;
+  std::uint32_t ring_tiles, kv_heads, kv, tid;
+  std::uint32_t k_code, v_code, k_meta, v_meta;
+
+  __device__ __forceinline__ TileLoader(const KvView& c, std::uint32_t kvh,
+                                        std::uint32_t h, std::uint32_t t)
+      : k_codes(reinterpret_cast<const std::uint32_t*>(c.k)),
+        v_codes(reinterpret_cast<const std::uint32_t*>(c.v)),
+        k_meta_ptr(c.k_meta),
+        v_meta_ptr(c.v_meta),
+        ring_tiles(c.ring_tiles),
+        kv_heads(kvh),
+        kv(h),
+        tid(t) {}
+
+  __device__ __forceinline__ void Fetch(std::uint32_t tile) {
+    const std::size_t tb = std::size_t{tile % ring_tiles} * kv_heads + kv;
+    k_code = k_codes[tb * 256 + tid];
+    v_code = v_codes[tb * 256 + tid];
+    k_meta = k_meta_ptr[tb * 64 + (tid >> 2U)];
+    v_meta = v_meta_ptr[tb * 64 + (tid >> 2U)];
+  }
+  __device__ __forceinline__ void Commit(
+      std::uint16_t (&s_k)[kKeyTile][kKStride],
+      std::uint16_t (&s_v)[kHeadDim][kVStride]) const {
+    const std::uint32_t slot = tid >> 4U;
+    const std::uint32_t chunk = tid & 15U;
+    const float ks = Half(static_cast<std::uint16_t>(k_meta));
+    const float ko = Half(static_cast<std::uint16_t>(k_meta >> 16U));
+    const auto pack2 = [&](std::uint32_t code, std::uint32_t shift, float s,
+                           float o) {
+      const std::uint16_t a = __builtin_bit_cast(
+          std::uint16_t,
+          SaturateToHalf((static_cast<float>((code >> shift) & 15U) + o) * s));
+      const std::uint16_t b = __builtin_bit_cast(
+          std::uint16_t,
+          SaturateToHalf(
+              (static_cast<float>((code >> (shift + 4U)) & 15U) + o) * s));
+      return std::uint32_t{a} | (std::uint32_t{b} << 16U);
+    };
+    const v4u kv4{pack2(k_code, 0U, ks, ko), pack2(k_code, 8U, ks, ko),
+                  pack2(k_code, 16U, ks, ko), pack2(k_code, 24U, ks, ko)};
+    *reinterpret_cast<v4u*>(&s_k[slot][chunk * 8]) = kv4;
+
+    const float vs = Half(static_cast<std::uint16_t>(v_meta));
+    const float vo = Half(static_cast<std::uint16_t>(v_meta >> 16U));
+    // XOR spreads the 8 row writes across LDS banks without conflicts.
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const std::uint32_t j = i ^ (chunk & 7U);
+      const __half vh = SaturateToHalf(
+          (static_cast<float>((v_code >> (4U * j)) & 15U) + vo) * vs);
+      s_v[chunk * 8 + j][slot] = __builtin_bit_cast(std::uint16_t, vh);
+    }
+  }
+};
+
 /// Attends one 16-key tile staged in LDS for 16 query heads of one row.
 __device__ __forceinline__ void AttendTile(
     const std::uint16_t (&s_k)[kKeyTile][kKStride],
@@ -153,7 +255,8 @@ __global__ void __launch_bounds__(kThreads)
 /// Multi-row partial: block (row group of up to 8, kv head, segment). All waves
 /// share each 16-key K/V tile through double-buffered LDS, preserving exact
 /// per-row bits.
-__global__ void __launch_bounds__(kThreads)
+template<bool kPacked>
+__global__ void __launch_bounds__(kThreads, 2)
     PartialSharedKernel(AttentionArgs a, std::uint32_t first_segment,
                         std::uint32_t segments) {
   __shared__ std::uint16_t s_k[2][kKeyTile][kKStride];
@@ -211,36 +314,20 @@ __global__ void __launch_bounds__(kThreads)
 
   const std::uint32_t first_tile = block_from / kKeyTile;
   const std::uint32_t end_tile = (block_to + kKeyTile - 1) / kKeyTile;
-  const std::uint32_t k_slot = tid / (kHeadDim / 8);
-  const std::uint32_t k_col = (tid % (kHeadDim / 8)) * 8;
-  const std::uint32_t v_dim = tid / (kKeyTile / 8);
-  const std::uint32_t v_slot = (tid % (kKeyTile / 8)) * 8;
+  TileLoader<kPacked> loader(a.cache, a.kv_heads, kv, tid);
 
-  uint4 k_next, v_next;
-  const auto fetch = [&](std::uint32_t tile) {
-    const std::size_t base =
-        (std::size_t{tile % a.cache.ring_tiles} * a.kv_heads + kv) *
-        kTileValues;
-    k_next = reinterpret_cast<const uint4*>(a.cache.k + base)[tid];
-    v_next = reinterpret_cast<const uint4*>(a.cache.v + base)[tid];
-  };
-  const auto commit = [&](std::uint32_t stage) {
-    *reinterpret_cast<uint4*>(&s_k[stage][k_slot][k_col]) = k_next;
-    *reinterpret_cast<uint4*>(&s_v[stage][v_dim][v_slot]) = v_next;
-  };
-
-  fetch(first_tile);
-  commit(0);
+  loader.Fetch(first_tile);
+  loader.Commit(s_k[0], s_v[0]);
   if (first_tile + 1 < end_tile)
-    fetch(first_tile + 1);
+    loader.Fetch(first_tile + 1);
 
   for (std::uint32_t tile = first_tile; tile < end_tile; ++tile) {
     const std::uint32_t stage = (tile - first_tile) & 1U;
     __syncthreads();
     if (tile + 1 < end_tile)
-      commit(stage ^ 1U);
+      loader.Commit(s_k[stage ^ 1U], s_v[stage ^ 1U]);
     if (tile + 2 < end_tile)
-      fetch(tile + 2);
+      loader.Fetch(tile + 2);
     __builtin_amdgcn_sched_barrier(0);
 
     const std::uint32_t first = tile * kKeyTile;
@@ -304,7 +391,8 @@ __global__ void __launch_bounds__(kThreads)
 
 /// Block (row group of 8, kv head): all 8 waves share each 16-key K/V tile
 /// through double-buffered LDS, reducing global KV reads by 8x during prefill.
-__global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
+template<bool kPacked>
+__global__ void __launch_bounds__(kThreads, 2) WholeKernel(AttentionArgs a) {
   __shared__ std::uint16_t s_k[2][kKeyTile][kKStride];
   __shared__ std::uint16_t s_v[2][kHeadDim][kVStride];
 
@@ -342,39 +430,22 @@ __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
     query[d] = Load(q_ptr + d * 16);
   }
 
-  // Each of the 256 threads loads one uint4 (8 halfs) of K and one of V.
-  const std::uint32_t k_slot = tid / (kHeadDim / 8);
-  const std::uint32_t k_col = (tid % (kHeadDim / 8)) * 8;
-  const std::uint32_t v_dim = tid / (kKeyTile / 8);
-  const std::uint32_t v_slot = (tid % (kKeyTile / 8)) * 8;
-
-  uint4 k_next, v_next;
-  const auto fetch = [&](std::uint32_t tile) {
-    const std::size_t base =
-        (std::size_t{tile % a.cache.ring_tiles} * a.kv_heads + kv) *
-        kTileValues;
-    k_next = reinterpret_cast<const uint4*>(a.cache.k + base)[tid];
-    v_next = reinterpret_cast<const uint4*>(a.cache.v + base)[tid];
-  };
-  const auto commit = [&](std::uint32_t stage) {
-    *reinterpret_cast<uint4*>(&s_k[stage][k_slot][k_col]) = k_next;
-    *reinterpret_cast<uint4*>(&s_v[stage][v_dim][v_slot]) = v_next;
-  };
+  TileLoader<kPacked> loader(a.cache, a.kv_heads, kv, tid);
 
   if (first_tile < end_tile) {
-    fetch(first_tile);
-    commit(0);
+    loader.Fetch(first_tile);
+    loader.Commit(s_k[0], s_v[0]);
     if (first_tile + 1 < end_tile)
-      fetch(first_tile + 1);
+      loader.Fetch(first_tile + 1);
   }
 
   for (std::uint32_t tile = first_tile; tile < end_tile; ++tile) {
     const std::uint32_t stage = (tile - first_tile) & 1U;
     __syncthreads();
     if (tile + 1 < end_tile)
-      commit(stage ^ 1U);
+      loader.Commit(s_k[stage ^ 1U], s_v[stage ^ 1U]);
     if (tile + 2 < end_tile)
-      fetch(tile + 2);
+      loader.Fetch(tile + 2);
     __builtin_amdgcn_sched_barrier(0);
 
     const std::uint32_t first = tile * kKeyTile;
@@ -402,7 +473,10 @@ __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
 void Attention(const AttentionArgs& a, hipStream_t stream) {
   if (a.rows > kMaxGemvRows) {
     const std::uint32_t row_blocks = (a.rows + kWaves - 1) / kWaves;
-    WholeKernel<<<row_blocks * a.kv_heads, kThreads, 0, stream>>>(a);
+    if (a.cache.packed)
+      WholeKernel<true><<<row_blocks * a.kv_heads, kThreads, 0, stream>>>(a);
+    else
+      WholeKernel<false><<<row_blocks * a.kv_heads, kThreads, 0, stream>>>(a);
     CheckLaunch("Attention");
     return;
   }
@@ -412,10 +486,16 @@ void Attention(const AttentionArgs& a, hipStream_t stream) {
   const std::uint32_t first = a.segments.Of(oldest);
   const std::uint32_t segments =
       a.segments.Of(a.first_position + a.rows - 1) - first + 1;
-  if (a.rows > 1) {
+  if (a.cache.packed) {
     const std::uint32_t row_groups = (a.rows + kWaves - 1) / kWaves;
-    PartialSharedKernel<<<row_groups * a.kv_heads * segments, kThreads, 0,
-                          stream>>>(a, first, segments);
+    PartialSharedKernel<true>
+        <<<row_groups * a.kv_heads * segments, kThreads, 0, stream>>>(a, first,
+                                                                      segments);
+  } else if (a.rows > 1) {
+    const std::uint32_t row_groups = (a.rows + kWaves - 1) / kWaves;
+    PartialSharedKernel<false>
+        <<<row_groups * a.kv_heads * segments, kThreads, 0, stream>>>(a, first,
+                                                                      segments);
   } else {
     const std::uint32_t tasks = a.rows * a.kv_heads * segments;
     PartialKernel<<<(tasks + kWaves - 1) / kWaves, kThreads, 0, stream>>>(

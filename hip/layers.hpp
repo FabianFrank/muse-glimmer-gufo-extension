@@ -63,17 +63,25 @@ void ArgmaxRows(const float* logits, std::int32_t* best, std::uint32_t rows,
 // so one token's queries of one KV head are a 16 x 16 matrix-core operand.
 inline constexpr std::uint32_t kHeadDim = 128;
 inline constexpr std::uint32_t kShare = 16;
-/// Keys are stored in tiles of 16 positions, binary16. With
+/// Keys are stored in tiles of 16 positions. Unpacked (binary16), with
 /// tile = (position / 16) % ring_tiles:
 ///   k[tile][kv_head][position % 16][dim], v[tile][kv_head][dim][position % 16]
+/// Packed (global layers, 4-bit groups of 32):
+///   k, v (as uint32_t): [tile][kv_head][slot][group][4] (8 nibbles per word)
+///   k_meta, v_meta:     [tile][kv_head][slot][group] (low16=scale, high16=off)
 inline constexpr std::uint32_t kKeyTile = 16;
+inline constexpr std::uint32_t kKvGroup = 32;
+inline constexpr std::uint32_t kKvGroups = kHeadDim / kKvGroup;
 
 /// One session's keys and values of one layer. Every slot must hold finite
 /// values, written or not.
 struct KvView {
-  std::uint16_t* k;
-  std::uint16_t* v;
-  std::uint32_t ring_tiles;
+  std::uint16_t* k{nullptr};
+  std::uint16_t* v{nullptr};
+  std::uint32_t ring_tiles{0};
+  std::uint32_t* k_meta{nullptr};
+  std::uint32_t* v_meta{nullptr};
+  bool packed{false};
 };
 
 /// Normalizes, scales and rotates the projected rows at consecutive

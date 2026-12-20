@@ -118,15 +118,20 @@ std::uint32_t Executor::RingRows(std::uint32_t max_context) const {
 
 std::size_t Executor::CacheBytes(std::uint32_t max_context) const {
   const Config& c = model_.config;
-  std::size_t rows = 0;
+  const std::size_t ring = RingRows(max_context);
+  const std::size_t all = RoundUp(max_context, kKeyTile);
+  std::size_t bytes = 0;
+  // Packed global row: 2 (K+V) * kv_heads * (128/2 code B + 4*4 meta B).
+  const std::size_t packed_row =
+      std::size_t{2} * c.num_kv_heads * (kHeadDim / 2 + kKvGroups * 4);
+  const std::size_t half_row =
+      std::size_t{2} * c.KvDim() * sizeof(std::uint16_t);
   for (std::uint32_t i = 0; i < c.num_layers; ++i)
-    rows +=
-        c.IsSliding(i) ? RingRows(max_context) : RoundUp(max_context, kKeyTile);
-  std::size_t values = rows * 2 * c.KvDim();
+    bytes += c.IsSliding(i) ? ring * half_row : all * packed_row;
   if (draft_ != nullptr)
-    values += std::size_t{RingRows(max_context)} * 2 * draft_->config.KvDim() *
-              draft_->layers.size();
-  return values * sizeof(std::uint16_t);
+    bytes += ring * 2 * draft_->config.KvDim() * draft_->layers.size() *
+             sizeof(std::uint16_t);
+  return bytes;
 }
 
 std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
@@ -138,7 +143,12 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   cache->max_context = max_context;
   const std::uint32_t all = RoundUp(max_context, kKeyTile) / kKeyTile;
   const std::uint32_t ring = RingRows(max_context) / kKeyTile;
-  const std::size_t tile = std::size_t{c.KvDim()} * kKeyTile;
+  const std::size_t half_tile =
+      std::size_t{c.KvDim()} * kKeyTile * sizeof(std::uint16_t);
+  const std::size_t code_tile =
+      std::size_t{c.num_kv_heads} * kKeyTile * (kHeadDim / 2);
+  const std::size_t meta_tile = std::size_t{c.num_kv_heads} * kKeyTile *
+                                kKvGroups * sizeof(std::uint32_t);
   cache->bytes = CacheBytes(max_context);
   if (hipMalloc(&cache->allocation, cache->bytes) != hipSuccess) {
     cache->allocation = nullptr;
@@ -149,18 +159,37 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   }
   // Attention multiplies masked slots by zero, so they must be finite.
   Check(hipMemset(cache->allocation, 0, cache->bytes), "clearing a cache");
-  auto* at = static_cast<std::uint16_t*>(cache->allocation);
+  auto* at = static_cast<std::uint8_t*>(cache->allocation);
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
-    const std::uint32_t tiles = c.IsSliding(i) ? ring : all;
-    cache->layers.push_back(
-        {.k = at, .v = at + tile * tiles, .ring_tiles = tiles});
-    at += 2 * tile * tiles;
+    if (c.IsSliding(i)) {
+      const std::size_t half = half_tile * ring;
+      cache->layers.push_back({.k = reinterpret_cast<std::uint16_t*>(at),
+                               .v = reinterpret_cast<std::uint16_t*>(at + half),
+                               .ring_tiles = ring,
+                               .k_meta = nullptr,
+                               .v_meta = nullptr,
+                               .packed = false});
+      at += 2 * half;
+    } else {
+      const std::size_t codes = code_tile * all;
+      const std::size_t meta = meta_tile * all;
+      cache->layers.push_back(
+          {.k = reinterpret_cast<std::uint16_t*>(at),
+           .v = reinterpret_cast<std::uint16_t*>(at + codes),
+           .ring_tiles = all,
+           .k_meta = reinterpret_cast<std::uint32_t*>(at + 2 * codes),
+           .v_meta = reinterpret_cast<std::uint32_t*>(at + 2 * codes + meta),
+           .packed = true});
+      at += 2 * (codes + meta);
+    }
   }
   if (draft_ != nullptr) {
-    const std::size_t half =
-        std::size_t{draft_->config.KvDim()} * kKeyTile * ring;
+    const std::size_t half = std::size_t{draft_->config.KvDim()} * kKeyTile *
+                             ring * sizeof(std::uint16_t);
     for (std::size_t i = 0; i < draft_->layers.size(); ++i, at += 2 * half)
-      cache->draft.push_back({.k = at, .v = at + half, .ring_tiles = ring});
+      cache->draft.push_back({.k = reinterpret_cast<std::uint16_t*>(at),
+                              .v = reinterpret_cast<std::uint16_t*>(at + half),
+                              .ring_tiles = ring});
   }
   return cache;
 }

@@ -22,6 +22,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E15 | Prefill product: bank-free activation staging, aliased epilogue LDS and unrolled group loop | prefill 2,048 tokens 2,719 → 2,694 ms (-0.9%); LDS 24.6 → 19.5 KB | retained |
 | E16 | Prefill attention sharing K/V tiles across 8 query rows in double-buffered LDS | `WholeKernel` at depth 32,768: 610.6 → 527.0 ms (-13.7%); VGPR 248 → 192 | retained |
 | E17 | Multi-row decode attention sharing K/V tiles across up to 8 rows in LDS | depth 32,768: 8-row partials 4.12 → 3.18 ms (-22.8%), 16-row 6.19 → 4.98 ms (-19.5%); bit-exact | retained |
+| E18 | Packed INT4 storage of global layers' KV cache (32-dim groups, 20 B vs 64 B) | global 1-row attention at 32,768: 2.10 → 1.27 ms (-39.5%); 8-row 71.6 → 71.4 ms; KV memory 3.8 → 1.34 GB at 262k; bit-exact | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -420,3 +421,37 @@ Bit-exactness: `muse_glimmer_attention_test` passes, and
 `muse_glimmer_draft_probe ... exact` reports 0 of 310 positions differing in
 logits and per-layer residuals at widths 1, 2, 5, 13 and 16, plain and
 drafting.
+
+## E18: packed INT4 storage of the global layers' keys and values
+
+December 20, 2026. Global layers' keys and values were already quantized to 4
+bits in groups of 32 (`PrepareKernel`) but expanded back to binary16 in device
+memory (64 bytes per group). They are now stored packed: 16 bytes of 4-bit
+codes plus 4 bytes of binary16 scale and offset per 32-element group (20 bytes,
+3.2× smaller), and dequantized to the same binary16 values on the fly while
+staging each 16-key tile into LDS (`TileLoader<true>` in
+`hip/attention.hip.cpp`). Sliding and drafter layers remain binary16.
+`StateKernel`, `CacheAdapter` (`kGlobal` `layout_version = 2`), and
+`kStateAbi` (`muse-glimmer-session-v2`) are updated accordingly.
+
+Session KV cache size drops from 3.74 to 1.34 GB at 262,144 tokens (and 14.0 to
+4.7 GB at 1,048,576). Using `ext_vector_type(4)` in `TileLoader<false>` keeps
+scratch at 0 bytes across all four attention kernel variants (E10).
+
+`rocprofv3` kernel trace at depth 32,768 (`muse_glimmer_draft_probe ... trace
+32768`, against E17):
+
+| Phase | E17 (FP16 global KV) | E18 (Packed INT4 global KV) |
+| --- | ---: | ---: |
+| 1-row global partials (13 layers) | 2.10 ms | 1.27 ms (-39.5%) |
+| 1-row forward | 69.4 ms | 68.9 ms |
+| 8-row partials (all 52 layers) | 3.18 ms | 2.96 ms (-6.9%) |
+| 8-row forward | 71.6 ms | 71.4 ms |
+| 16-row partials + merge | 4.98 + 1.22 = 6.20 ms | 5.35 + 0.70 = 6.05 ms |
+| Prefill `WholeKernel` (52 layers) | 526.3 ms | 591.5 ms (+65.2 ms) |
+
+Tradeoff: `WholeKernel<true>` uses 216 VGPRs (1 block per CU vs 2 at 192 VGPRs)
+and dequantizes during compute-bound prefill (+2.0% prefill at depth 32,768,
+still faster than pre-E16's 610.6 ms), while long-context decode/verify and KV
+capacity gain substantially. All 13 `muse_glimmer` tests (including prompt
+cache save/restore in `session_test`) pass.
