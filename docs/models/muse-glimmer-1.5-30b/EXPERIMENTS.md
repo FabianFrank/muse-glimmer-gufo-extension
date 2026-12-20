@@ -23,6 +23,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E16 | Prefill attention sharing K/V tiles across 8 query rows in double-buffered LDS | `WholeKernel` at depth 32,768: 610.6 → 527.0 ms (-13.7%); VGPR 248 → 192 | retained |
 | E17 | Multi-row decode attention sharing K/V tiles across up to 8 rows in LDS | depth 32,768: 8-row partials 4.12 → 3.18 ms (-22.8%), 16-row 6.19 → 4.98 ms (-19.5%); bit-exact | retained |
 | E18 | Packed INT4 storage of global layers' KV cache (32-dim groups, 20 B vs 64 B) | global 1-row attention at 32,768: 2.10 → 1.27 ms (-39.5%); 8-row 71.6 → 71.4 ms; KV memory 3.8 → 1.34 GB at 262k; bit-exact | retained |
+| E19 | Copy verified logits into `session.logits` once per step instead of per accepted token | removes up to 15 × 808 KB CPU copies per verify step (~1.5 ms at 16 rows); all 15 `check_serving.py drafting` checks identical | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -455,3 +456,18 @@ and dequantizes during compute-bound prefill (+2.0% prefill at depth 32,768,
 still faster than pre-E16's 610.6 ms), while long-context decode/verify and KV
 capacity gain substantially. All 13 `muse_glimmer` tests (including prompt
 cache save/restore in `session_test`) pass.
+
+## E19: copy verified logits once per speculative step
+
+December 20, 2026. `KeepVerified` (`runner.cpp`) called `engine_->Accept` on
+every verified token, copying 808 KB of FP32 logits (`202,048 × 4` bytes) into
+`session.logits` up to 16 times per step (~1.6 ms in host benchmark; Rust
+sampling itself takes 0.22 ms greedy / 0.60 ms sampled for 16 rows, and D2H
+`ReadLogits` takes 0.16 ms on unified memory). `KeepVerified` now samples
+directly from `engine_->VerifiedLogits(row + i)` via `SelectFromLogits` and
+copies only the final row into `session.logits` once on exit.
+
+All 13 `muse_glimmer` tests and all 15 `tools/check_serving.py drafting` checks
+pass with identical plain and drafted replies (code greedy 78.1 tok/s, maths
+sampled 73.7 tok/s, JSON schema 87.3 tok/s, held-out Python 157.6 tok/s,
+held-out extraction 188.3 tok/s).

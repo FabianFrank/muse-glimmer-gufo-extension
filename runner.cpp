@@ -411,27 +411,8 @@ public:
       ext::TextRunnerState& state,
       sampling::SamplerState& sampler) const override {
     auto& s = Get(state);
-    const Session& session = s.session();
-    ext::TextDecodeSelection out;
-    if (session.position >= engine_->options().max_context) {
-      out.stop = true;
-      return out;
-    }
-    if (session.logits.empty())
-      throw std::logic_error("muse_glimmer: no logits to sample");
-    const auto forced = ForcedToken(s, sampler);
-    const TokenId token =
-        forced ? *forced : static_cast<TokenId>(sampler.Sample(session.logits));
-    out.logprobs = sampling::CollectLogprobs(session.logits, token,
-                                             sampler.config().logprobs);
-    if (state.stop_at_eos() && IsStop(token)) {
-      out.stop = true;
-      return out;
-    }
-    out.token = token;
-    OutputStream preview = s.stream;
-    out.piece = Push(s, preview, token);
-    return out;
+    return SelectFromLogits(s, s.session().logits, state.stop_at_eos(),
+                            sampler);
   }
   void Advance(ext::TextRunnerState& state, Token token) const override {
     auto& s = Get(state);
@@ -791,25 +772,62 @@ private:
     return steps;
   }
 
+  [[nodiscard]] ext::TextDecodeSelection SelectFromLogits(
+      State& s, std::span<const float> logits, bool stop_at_eos,
+      sampling::SamplerState& sampler) const {
+    const Session& session = s.session();
+    ext::TextDecodeSelection out;
+    if (session.position >= engine_->options().max_context) {
+      out.stop = true;
+      return out;
+    }
+    if (logits.empty())
+      throw std::logic_error("muse_glimmer: no logits to sample");
+    const auto forced = ForcedToken(s, sampler);
+    const TokenId token =
+        forced ? *forced : static_cast<TokenId>(sampler.Sample(logits));
+    out.logprobs =
+        sampling::CollectLogprobs(logits, token, sampler.config().logprobs);
+    if (stop_at_eos && IsStop(token)) {
+      out.stop = true;
+      return out;
+    }
+    out.token = token;
+    OutputStream preview = s.stream;
+    out.piece = Push(s, preview, token);
+    return out;
+  }
+
   /// Moves the session past tokens[0], which `step` holds, and past each draft
   /// after it that is what the sampler selects there.
   void KeepVerified(State& state, std::size_t row,
                     std::span<const std::int32_t> tokens,
                     sampling::SamplerState& sampler,
                     ext::TextDecodeStep& step) const {
+    std::size_t accepted = 0;
+    const auto finish = [&] {
+      const auto logits = engine_->VerifiedLogits(row + accepted);
+      state.session().logits.assign(logits.begin(), logits.end());
+    };
     for (std::size_t i = 0;; ++i) {
-      engine_->Accept(state.session(), row + i);
+      accepted = i;
+      ++state.session().position;
       Commit(state, static_cast<TokenId>(tokens[i]));
-      if (i + 1 == tokens.size())
+      if (i + 1 == tokens.size()) {
+        finish();
         return;
+      }
       const auto draws = sampler.SaveDrawState();
-      auto selection = SelectNext(state, sampler);
+      auto selection = SelectFromLogits(state, engine_->VerifiedLogits(row + i),
+                                        state.stop_at_eos(), sampler);
       if (selection.stop) {
+        finish();
         step.stop = true;
         step.terminal_logprobs = std::move(selection.logprobs);
         return;
       }
       if (static_cast<std::int32_t>(selection.token) != tokens[i + 1]) {
+        finish();
         // The next step selects it again, with the same draw.
         sampler.RestoreDrawState(draws);
         return;
