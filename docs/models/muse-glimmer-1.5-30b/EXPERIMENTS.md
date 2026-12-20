@@ -570,9 +570,14 @@ tokens, `main` → E24, all replies identical):
 | Greedy | 14.8 → 103.7 tok/s (+601%) | 144.2 → 155.8 tok/s (+8.0%) |
 | Sampled (temp 0.8, seed 1) | 15.2 → 98.7 tok/s (+551%) | 192.5 → 216.2 tok/s (+12.3%) |
 
-Realistic mixed-prompt suite with DFlash2 (`main` → E24, 408–450 tokens, all
-10/10 replies identical): C++ refactoring +2.8% greedy (56.4 → 58.0) / +4.8%
-sampled (50.9 → 53.3), novel C++ code +3.1% greedy (48.0 → 49.5) / +0.2%
-sampled (49.3 → 49.4), RAG QA / JSON extraction / technical explanation within
-±0.5–1.7%. All 13 `muse_glimmer` tests and all 20 `check_serving.py drafting
-cache` checks pass.
+ABBA realistic mixed-prompt suite with DFlash2 (`main` → E24, 450 tokens,
+greedy and default sampling `temperature: 1.0, top_p: 0.95, top_k: 64, seed:
+42`, all 10/10 replies identical across all 4 arms): greedy decode geomean
+67.6 → 68.1 tok/s (+0.8%; C++ refactoring +3.7%, novel C++ code +2.8%, RAG QA
+-1.2%, JSON extraction -0.7%, technical explanation -0.4%), sampled decode
+geomean 52.1 → 51.6 tok/s (-0.9%; C++ refactoring +1.0%, novel C++ code +1.1%,
+technical explanation +0.4%, RAG QA -3.3%, JSON extraction -3.6%; per-round
+latency is faster on branch, with the RAG/JSON dips coming from 1–3 fewer
+accepted draft tokens / extra rounds). All 13 `muse_glimmer` tests (including
+packed INT4 KV bit-exactness in `attention_test`) and `check_serving.py`
+`drafting`, `cache`, and `chat` suites pass.
