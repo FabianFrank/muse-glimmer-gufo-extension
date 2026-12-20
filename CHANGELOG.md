@@ -3,14 +3,39 @@
 Notable user-facing changes are recorded here. Versions follow `version` in
 [extension.json](extension.json).
 
-## Unreleased
+## 0.1.1 (2026-12-20)
+
+Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs extension API
+0.3.116 or later.
+
+### Features
+
+* **speculative:** prompt lookup speculation before DFlash2 (and when running
+  without a drafter), accelerating edits and verbatim-copy workloads (up to
+  +601% without a drafter, +8–12% with DFlash2 on file edits) with identical
+  replies.
 
 ### Performance
 
+* **memory:** store the 13 global layers' KV cache as packed 4-bit codes with
+  binary16 scale and offset (320 B vs. 1,024 B per position per layer). Cuts
+  session KV memory from 3.74 to 1.34 GB at 262k context (14.0 to 4.7 GB at 1M)
+  and speeds up 1-row global attention at 32k by 39.5%, with bit-identical
+  outputs. Bumps the global prompt-cache layout to version 2
+  (`muse-glimmer-session-v2`); older disk cache entries are ignored and
+  repopulated.
 * **attention:** long prompts decode faster: at 262,000 tokens a forward takes
   10% less time for one token and 17% less for 16, as drafting uses. With
   `--context 1048576`, short prompts are no longer 3% slower. Replies to prompts
   beyond 8,192 tokens can be worded differently than in 0.1.0.
+* **attention:** share K/V tiles through LDS across rows in prefill
+  (`WholeKernel`, -13.7% at 32k) and multi-row decode/verify
+  (`PartialSharedKernel`, -20 to -23% at 32k).
+* **drafting & fusions:** split `TopCandidates`, fused `ConvolveQuantize` /
+  `ConvolveResidualNorm`, fused `MergeQuantizeKernel`, paired `FuseDraft` K/V
+  projections, single-copy `KeepVerified`, and padded prefill `GemmKernel` LDS.
+  Cuts draft time from 11.4 to 10.9 ms and decode kernel dispatches from 602 to
+  548.
 
 ## 0.1.0 (2026-12-20)
 
