@@ -539,28 +539,33 @@ drafting`, E21 → E22): code greedy 80.1 → 79.2, code sampled 58.4 → 55.7,
 maths greedy 81.2 → 77.8, maths sampled 74.3 → 71.9, JSON schema 88.1 → 74.1
 tok/s. Rejected; a reduced draft head needs a dynamic per-session token table.
 
-## E23: deterministic split-K `BrainKernel` and updated draft policy costs
+## E23: remove `BrainKernel` split-K and update draft policy costs
 
-December 20, 2026. E20's `BrainKernel` split-K used FP32 `atomicAdd`, whose
-non-deterministic summation order could flip borderline sampled draft draws in
-`WalkLattice`. Each split now writes its partial to idle `gate_` scratch and
-`BrainReduceKernel` sums splits in fixed order `0..split_k - 1`, preserving the
-same draft latency (11.2 ms in `draft_probe ... trace 2048`) with deterministic
-output. `draft_policy.cpp`'s `kForwardMs` and `kDraftMs` (11.4 → 10.9 ms) are
-updated to the ABBA timings measured after E15–E21. `muse_glimmer_drafter_test`
-and `muse_glimmer_draft_policy_test` pass.
+December 20, 2026. E20's `BrainKernel` split-K (first with FP32 `atomicAdd`,
+then with deterministic `BrainReduceKernel`) saved only ~0.23 ms per draft block
+(~0.3% of a round), while its altered FP32 summation order flipped borderline
+draft proposals by ±1–3 rounds on RAG and JSON extraction prompts, swinging
+end-to-end throughput by ±3%. Removing `BrainKernel` split-K restores
+bit-identical draft chains to `main` while keeping E20's 4-way split
+`TopCandidates` and fused `ConvolveQuantize` / `ConvolveResidualNorm`.
+`draft_policy.cpp`'s `kForwardMs` and `kDraftMs` (11.4 → 10.9 ms) are updated
+to the ABBA timings measured after E15–E21. `muse_glimmer_drafter_test` and
+`muse_glimmer_draft_policy_test` pass.
 
 ## E24: prompt lookup speculation
 
 December 20, 2026. `Runner` (`runner.cpp`) now maintains each session's
 committed token history (including restoring it from `ReplyContext` after a
 100% prompt-cache hit) and queries `gufo::speculative::PromptLookup` before
-invoking DFlash2 (12-token match greedy, 24-token match sampled, rejecting
-copies that cross message-framing tokens). Because 16-row verification costs
-only +1.9 ms over 8-row on Muse Glimmer, both greedy and sampled copies propose
-up to 15 tokens (capping sampled copies to 7 regressed file-edit with DFlash2
-from 192.5 to 118.7 tok/s). Prompt lookup also enables multi-token decode when
-no drafter is loaded.
+invoking DFlash2 (24-token match when DFlash2 is active or sampling, 12-token
+match for greedy without a drafter, rejecting copies that cross message-framing
+tokens). Requiring 24 tokens when DFlash2 is active avoids false triggers on
+short verbatim quotes in paraphrased RAG summaries while preserving full gains
+on code/file editing. Because 16-row verification costs only +1.9 ms over 8-row
+on Muse Glimmer, both greedy and sampled copies propose up to 15 tokens
+(capping sampled copies to 7 regressed file-edit with DFlash2 from 192.5 to
+118.7 tok/s). Prompt lookup also enables multi-token decode when no drafter is
+loaded.
 
 File-edit workload (renaming `DraftCalibration` in `draft_policy.hpp`, 663
 tokens, `main` → E24, all replies identical):
@@ -570,14 +575,18 @@ tokens, `main` → E24, all replies identical):
 | Greedy | 14.8 → 103.7 tok/s (+601%) | 144.2 → 155.8 tok/s (+8.0%) |
 | Sampled (temp 0.8, seed 1) | 15.2 → 98.7 tok/s (+551%) | 192.5 → 216.2 tok/s (+12.3%) |
 
-ABBA realistic mixed-prompt suite with DFlash2 (`main` → E24, 450 tokens,
-greedy and default sampling `temperature: 1.0, top_p: 0.95, top_k: 64, seed:
-42`, all 10/10 replies identical across all 4 arms): greedy decode geomean
-67.6 → 68.1 tok/s (+0.8%; C++ refactoring +3.7%, novel C++ code +2.8%, RAG QA
--1.2%, JSON extraction -0.7%, technical explanation -0.4%), sampled decode
-geomean 52.1 → 51.6 tok/s (-0.9%; C++ refactoring +1.0%, novel C++ code +1.1%,
-technical explanation +0.4%, RAG QA -3.3%, JSON extraction -3.6%; per-round
-latency is faster on branch, with the RAG/JSON dips coming from 1–3 fewer
-accepted draft tokens / extra rounds). All 13 `muse_glimmer` tests (including
-packed INT4 KV bit-exactness in `attention_test`) and `check_serving.py`
-`drafting`, `cache`, and `chat` suites pass.
+ABBA realistic mixed-prompt suite with DFlash2 (`main` → E24 + E23 split-K
+removal, 450 tokens, greedy and default sampling `temperature: 1.0, top_p:
+0.95, top_k: 64, seed: 42`, all 10/10 replies and draft round counts identical
+across all 4 arms):
+
+- **Greedy:** decode geomean 67.6 → 68.4 tok/s (+1.3%), mean 72.5 → 73.5
+  (+1.4%); every prompt faster (`refactor_cpp` +3.2%, `rag_doc_qa` +0.9%,
+  `novel_code` +0.9%, `json_extract` +0.7%, `tech_explain` +0.8%).
+- **Default sampling:** decode geomean 52.1 → 52.5 tok/s (+0.8%), mean 56.8 →
+  57.2 (+0.8%); every prompt faster (`refactor_cpp` +0.8%, `rag_doc_qa` +0.9%,
+  `novel_code` +0.8%, `json_extract` +0.7%, `tech_explain` +0.7%).
+
+All 13 `muse_glimmer` tests (including packed INT4 KV bit-exactness in
+`attention_test`) and `check_serving.py` `drafting`, `cache`, and `chat` suites
+pass.

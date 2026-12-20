@@ -114,19 +114,13 @@ void Drafter::Draft(std::span<const Request> requests) {
   }
   const std::uint32_t projected = 2 * kConvTaps * c.ConvGroups();
   const std::uint32_t hidden = c.hidden_size;
-  const std::size_t gate_floats =
-      std::size_t{max_blocks_} * kDraftBlock * c.ffn_size;
-  float* const conv_scratch =
-      std::size_t{rows} * projected * 16 <= gate_floats ? gate_ : nullptr;
-  float* const sel_scratch =
-      std::size_t{kDrafts} * c.rank * 16 <= gate_floats ? gate_ : nullptr;
   EmbedTokens(target_.embedding, tokens_, x_, rows, 0.0F, stream_, false);
   ResidualNorm(x_, nullptr, draft_.layers[0].attn_norm, c.rms_eps, h_, rows,
                hidden, stream_);
   for (std::size_t i = 0; i < draft_.layers.size(); ++i) {
     const DraftLayer& w = draft_.layers[i];
     MultiplyBrain(w.attn_conv.projection, projected, h_, dynamic_, rows, hidden,
-                  stream_, conv_scratch);
+                  stream_);
     ConvolveQuantize(w.attn_conv, dynamic_, h_, act_, rows, hidden, stream_);
     ProjectBlocks({{w.q, q_}, {w.k, k_}, {w.v, v_}}, rows);
     for (std::uint32_t b = 0; b < blocks; ++b) {
@@ -162,7 +156,7 @@ void Drafter::Draft(std::span<const Request> requests) {
     ConvolveResidualNorm(w.attn_conv, dynamic_, y_, x_, w.ffn_norm, c.rms_eps,
                          h_, rows, hidden, stream_);
     MultiplyBrain(w.ffn_conv.projection, projected, h_, dynamic_, rows, hidden,
-                  stream_, conv_scratch);
+                  stream_);
     ConvolveQuantize(w.ffn_conv, dynamic_, h_, act_, rows, hidden, stream_);
     ProjectBlocks({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, rows);
     SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
@@ -179,8 +173,7 @@ void Drafter::Draft(std::span<const Request> requests) {
     const std::size_t row = std::size_t{b} * kDraftBlock + 1;
     const std::size_t out = std::size_t{b} * kDrafts;
     MultiplyBrain(draft_.selector, c.rank, h_ + row * hidden,
-                  condition_ + out * c.rank, kDrafts, hidden, stream_,
-                  sel_scratch);
+                  condition_ + out * c.rank, kDrafts, hidden, stream_);
     Project({{target_.lm_head, logits_ + out * c.vocab_size}},
             {.codes = act_.codes + row * (hidden / 4),
              .sums = act_.sums + row * (hidden / kGroupSize),

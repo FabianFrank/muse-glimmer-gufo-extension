@@ -29,12 +29,10 @@ void ResidualNorm(float* x, const float* add, const float* gain, float eps,
 inline constexpr std::uint32_t kBrainUnit = 64;
 
 /// y [rows][m] = x M^T, with x rounded to bfloat16, for a bfloat16 M [m][cols]
-/// stored by GroupRows in units of kBrainUnit columns. Optional `scratch`
-/// (at least rows * m * 16 * sizeof(float) bytes) enables deterministic
-/// split-K.
+/// stored by GroupRows in units of kBrainUnit columns.
 void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
                    float* y, std::uint32_t rows, std::uint32_t cols,
-                   hipStream_t stream, float* scratch = nullptr);
+                   hipStream_t stream);
 
 /// One side of a DraftConv over whole blocks. `dynamic` is the projection's
 /// output, [rows][2][2][cols / kConvGroup].

@@ -742,9 +742,11 @@ private:
           const auto t = static_cast<TokenId>(tok);
           return t == start_ || t == message_ || t == eom_ || IsStop(t);
         };
+        const std::size_t min_match = (sampled || engine_->has_drafter())
+                                          ? Lookup::kSampledMinMatch
+                                          : Lookup::kMinMatch;
         const auto match = lookup.Find(
-            history, std::span<const std::int32_t>(lane.tokens),
-            sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch,
+            history, std::span<const std::int32_t>(lane.tokens), min_match,
             [&](std::size_t start) {
               const std::size_t avail = std::min<std::size_t>(
                   Engine::kMaxDrafts, lookup.IndexedTokens() - start);

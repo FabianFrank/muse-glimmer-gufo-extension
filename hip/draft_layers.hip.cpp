@@ -49,14 +49,12 @@ __device__ __forceinline__ uint2 ToBrain(float4 x) {
                                                                     << 16);
 }
 
-/// One block per group of kRowGroup matrix rows, tile of 16 input rows, and
-/// split-K slice; a wave per 16 matrix rows; lanes and elements as in
-/// PackedGemv.
-template<bool kSplit>
+/// One block per group of kRowGroup matrix rows and tile of 16 input rows; a
+/// wave per 16 matrix rows; lanes and elements as in PackedGemv.
 __global__ void __launch_bounds__(kThreads)
     BrainKernel(const uint4* __restrict__ matrix, int m,
                 const float4* __restrict__ x, float* __restrict__ y, int rows,
-                int cols, int split_k) {
+                int cols) {
   constexpr int kTile = 16;
   constexpr int kStage = static_cast<int>(kBrainUnit);
   constexpr int kChunks = kStage / 8;  // of a matrix row
@@ -66,18 +64,11 @@ __global__ void __launch_bounds__(kThreads)
   __shared__ uint2 s_x[2][kTile][kParts];
   constexpr int kTall = static_cast<int>(kRowGroup);
   const int groups = (m + kTall - 1) / kTall;
-  const int base_blocks = groups * ((rows + kTile - 1) / kTile);
-  const int index = static_cast<int>(blockIdx.x) % base_blocks;
-  const int split = static_cast<int>(blockIdx.x) / base_blocks;
-  const int first = index % groups * kTall;
-  const int row0 = index / groups * kTile;
+  const int first = static_cast<int>(blockIdx.x) % groups * kTall;
+  const int row0 = static_cast<int>(blockIdx.x) / groups * kTile;
   const int tall = min(kTall, m - first);
   const int count = min(kTile, rows - row0);
-  const int total_stages = cols / kStage;
-  const int stage0 = total_stages * split / split_k;
-  const int stage1 = total_stages * (split + 1) / split_k;
-  if (stage0 >= stage1)
-    return;
+  const int stages = cols / kStage;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % 32;
   const int sub = lane % kTile;
@@ -105,23 +96,23 @@ __global__ void __launch_bounds__(kThreads)
       next[c] = from[std::size_t(stage) * tall * kChunks + c];
   };
   v8f sum{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-  fetch(stage0);
-  fetch_matrix(stage0);
+  fetch(0);
+  fetch_matrix(0);
   s_x[0][x_row][bank(x_row, x_part)] = x_next;
-  if (stage0 + 1 < stage1)
-    fetch(stage0 + 1);
-  for (int stage = stage0; stage < stage1; ++stage) {
-    const int cur = (stage - stage0) & 1;
+  if (stages > 1)
+    fetch(1);
+  for (int stage = 0; stage < stages; ++stage) {
+    const int cur = stage & 1;
     uint4 now[kChunks];
 #pragma unroll
     for (int c = 0; c < kChunks; ++c)
       now[c] = next[c];
-    if (stage + 1 < stage1)
+    if (stage + 1 < stages)
       fetch_matrix(stage + 1);
     __syncthreads();
-    if (stage + 1 < stage1)
+    if (stage + 1 < stages)
       s_x[cur ^ 1][x_row][bank(x_row, x_part)] = x_next;
-    if (stage + 2 < stage1)
+    if (stage + 2 < stages)
       fetch(stage + 2);
     // Keeps the loads above the products, which then hide their latency.
     __builtin_amdgcn_sched_barrier(0);
@@ -144,26 +135,9 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int row = tile + 2 * i + half;
-    if (row < tall) {
-      const std::size_t idx = std::size_t(row0 + sub) * m + first + row;
-      if constexpr (kSplit)
-        y[std::size_t(split) * rows * m + idx] = sum[i];
-      else
-        y[idx] = sum[i];
-    }
+    if (row < tall)
+      y[std::size_t(row0 + sub) * m + first + row] = sum[i];
   }
-}
-
-__global__ void __launch_bounds__(kThreads)
-    BrainReduceKernel(const float* __restrict__ partials, float* __restrict__ y,
-                      std::size_t count, int split_k) {
-  const std::size_t i = std::size_t{blockIdx.x} * kThreads + threadIdx.x;
-  if (i >= count)
-    return;
-  float sum = 0.0F;
-  for (int s = 0; s < split_k; ++s)
-    sum += partials[std::size_t(s) * count + i];
-  y[i] = sum;
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -535,35 +509,15 @@ void ResidualNorm(float* x, const float* add, const float* gain, float eps,
 
 void MultiplyBrain(const std::uint16_t* matrix, std::uint32_t m, const float* x,
                    float* y, std::uint32_t rows, std::uint32_t cols,
-                   hipStream_t stream, float* scratch) {
+                   hipStream_t stream) {
   if (cols % kBrainUnit != 0)
     throw std::invalid_argument("MultiplyBrain: unsupported width");
-  const std::uint32_t base_blocks =
+  const std::uint32_t blocks =
       (m + kRowGroup - 1) / kRowGroup * ((rows + 15) / 16);
-  const std::uint32_t stages = cols / kBrainUnit;
-  std::uint32_t split_k = 1;
-  if (scratch != nullptr && base_blocks < 40 && stages >= 8) {
-    split_k = std::min(stages / 4, (40 + base_blocks - 1) / base_blocks);
-    if (split_k > 16)
-      split_k = 16;
-  }
-  if (split_k > 1) {
-    BrainKernel<true><<<base_blocks * split_k, kThreads, 0, stream>>>(
-        reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
-        reinterpret_cast<const float4*>(x), scratch, static_cast<int>(rows),
-        static_cast<int>(cols), static_cast<int>(split_k));
-    CheckLaunch("MultiplyBrain split");
-    const std::size_t count = std::size_t{rows} * m;
-    const auto blocks =
-        static_cast<std::uint32_t>((count + kThreads - 1) / kThreads);
-    BrainReduceKernel<<<blocks, kThreads, 0, stream>>>(
-        scratch, y, count, static_cast<int>(split_k));
-  } else {
-    BrainKernel<false><<<base_blocks, kThreads, 0, stream>>>(
-        reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
-        reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
-        static_cast<int>(cols), 1);
-  }
+  BrainKernel<<<blocks, kThreads, 0, stream>>>(
+      reinterpret_cast<const uint4*>(matrix), static_cast<int>(m),
+      reinterpret_cast<const float4*>(x), y, static_cast<int>(rows),
+      static_cast<int>(cols));
   CheckLaunch("MultiplyBrain");
 }
 
