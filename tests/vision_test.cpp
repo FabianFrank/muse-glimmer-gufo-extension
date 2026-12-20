@@ -1,8 +1,12 @@
 // The host side of images: weights, sizes, resizing and prompts.
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <gufo/ext/sha256.hpp>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -83,6 +87,86 @@ void TestSizes() {
   }
 }
 
+/// The grids that are equally close to the shape of an image, which are the
+/// answer's candidates when there are two or more. The arithmetic is GridFor's.
+std::vector<TokenGrid> ClosestGrids(std::uint32_t width, std::uint32_t height) {
+  constexpr std::uint32_t kToken = 28;
+  constexpr std::uint32_t kMax = 4096;
+  double down = static_cast<double>(height) / kToken;
+  double across = static_cast<double>(width) / kToken;
+  const double ratio = across / down;
+  if (down * across > kMax) {
+    down = std::sqrt(kMax / ratio);
+    across = down * ratio;
+  }
+  const double shape = static_cast<double>(height) / width;
+  std::vector<TokenGrid> grids;
+  std::vector<double> distances;
+  for (const double h : {std::ceil(down), std::floor(down)}) {
+    for (const double w : {std::ceil(across), std::floor(across)}) {
+      if (h < 1.0 || w < 1.0 || h * w > kMax)
+        continue;
+      const TokenGrid grid{static_cast<std::uint32_t>(w),
+                           static_cast<std::uint32_t>(h)};
+      if (std::ranges::find(grids, grid) != grids.end())
+        continue;
+      grids.push_back(grid);
+      distances.push_back(std::abs(h / w - shape));
+    }
+  }
+  const double nearest = *std::ranges::min_element(distances);
+  std::vector<TokenGrid> closest;
+  for (std::size_t i = 0; i < grids.size(); ++i) {
+    if (distances[i] == nearest)
+      closest.push_back(grids[i]);
+  }
+  return closest;
+}
+
+/// transformers' grids for 6,603 sizes. GridFor must give the same one unless
+/// two grids are equally close: then transformers takes the one that a Python
+/// set yields first, and GridFor the larger.
+void TestGridsAgainstTransformers() {
+  std::ifstream file(std::string(MUSE_GLIMMER_FIXTURES) +
+                     "/vision_smart_resize.txt");
+  CHECK(file);
+  std::size_t sizes = 0;
+  std::size_t ties = 0;
+  std::size_t different = 0;
+  std::string line;
+  while (std::getline(file, line)) {
+    if (line.empty() || line[0] == '#')
+      continue;
+    std::istringstream fields(line);
+    std::uint32_t height = 0, width = 0, target_height = 0, target_width = 0;
+    CHECK(fields >> height >> width >> target_height >> target_width);
+    CHECK(target_height % 28 == 0 && target_width % 28 == 0);
+    const TokenGrid want{target_width / 28, target_height / 28};
+    const TokenGrid got = GridFor(width, height, 28, 4096);
+    ++sizes;
+    const auto closest = ClosestGrids(width, height);
+    if (closest.size() < 2) {
+      if (!(got == want))
+        std::fprintf(stderr, "%u wide by %u high: got %ux%u, want %ux%u\n",
+                     width, height, got.width, got.height, want.width,
+                     want.height);
+      CHECK(got == want);
+      continue;
+    }
+    ++ties;
+    different += got == want ? 0 : 1;
+    CHECK(std::ranges::find(closest, want) != closest.end());
+    CHECK(std::ranges::find(closest, got) != closest.end());
+    for (const TokenGrid& grid : closest)
+      CHECK(got.width * got.height >= grid.width * grid.height);
+  }
+  std::printf(
+      "%zu sizes, %zu with two equally close grids, %zu of them differ\n",
+      sizes, ties, different);
+  // The counts in MODEL.md.
+  CHECK(sizes == 6603 && ties == 656 && different == 578);
+}
+
 std::shared_ptr<const PreparedImage> Image(std::uint32_t tokens,
                                            std::uint8_t mark) {
   auto out = std::make_shared<PreparedImage>();
@@ -134,6 +218,7 @@ void TestPrompts() {
 int main() {
   TestWeights();
   TestSizes();
+  TestGridsAgainstTransformers();
   TestPrompts();
   std::puts("vision: ok");
   return 0;

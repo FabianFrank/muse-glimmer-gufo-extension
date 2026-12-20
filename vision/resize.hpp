@@ -15,9 +15,10 @@ struct TokenGrid {
 
 /// The grid of at most `max_tokens` whose shape is closest to the image's,
 /// among those that round each side of the image's size in tokens of
-/// `token_pixels` pixels up or down. Of two equally close ones, which every
-/// square image has, the larger: the released processor takes the one a
-/// Python set yields first. Throws std::invalid_argument for an empty image.
+/// `token_pixels` pixels up or down. Of two equally close ones, which many
+/// sizes have and not only squares, the larger: the released processor takes
+/// the one a Python set yields first. Throws std::invalid_argument for an empty
+/// image.
 [[nodiscard]] TokenGrid GridFor(std::uint32_t width, std::uint32_t height,
                                 std::uint32_t token_pixels,
                                 std::uint32_t max_tokens);

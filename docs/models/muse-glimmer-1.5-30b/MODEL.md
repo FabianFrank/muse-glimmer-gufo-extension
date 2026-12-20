@@ -131,9 +131,15 @@ the model's directory, so there is no `--mmproj`. The first image uploads them.
 
 **Preparation.** `vision/resize` picks the grid of at most 4,096 tokens, 28 × 28
 pixels each, whose shape is closest to the image's, and stretches the image to
-it with Pillow's Lanczos filter, bit for bit. Two grids are equally close for
-every square image whose side is not a multiple of 28. The larger is taken, as
-llama.cpp does; transformers takes whichever a Python set yields first.
+it with Pillow's Lanczos filter, bit for bit. Two grids are equally close
+whenever two of the candidates, each side rounded up or down, are the same
+distance from the image's shape. That is so for a square of 29 to 1,791 pixels
+whose side is not a multiple of 28, and for other sizes too, such as 73 wide by
+78 high. The larger grid is taken, as llama.cpp does; transformers takes
+whichever a Python set yields first. `tests/fixtures/vision_smart_resize.txt`
+has transformers' grid for 6,603 entries (6,046 different sizes). 656 of them
+have two equally close grids, and on 578 of those `GridFor` differs from
+transformers, always with the larger grid. On the other 5,947 it is equal.
 
 **Prompt.** The chat template writes `<|patch|>` for an image. `vision/prompt`
 replaces it by `<|image_start|>`, one `<|patch|>` per token and `<|image_end|>`.

@@ -10,6 +10,7 @@ tests/vision_test.cpp draws.
 
 import hashlib
 import json
+import math
 import random
 import sys
 
@@ -29,6 +30,29 @@ def pattern(width, height):
     return Image.fromarray((values & 255).astype(np.uint8))
 
 
+def tied(width, height):
+    """Whether two grids are equally close to the image's shape.
+
+    transformers takes the one that a Python set yields first and GridFor the
+    larger, so such sizes are left to tests/fixtures/vision_smart_resize.txt.
+    """
+    down, across = height / TOKEN, width / TOKEN
+    ratio = across / down
+    if down * across > MAX_TOKENS:
+        down = (MAX_TOKENS / ratio) ** 0.5
+        across = down * ratio
+    distances = [
+        abs(h / w - height / width)
+        for h, w in {
+            (h, w)
+            for h in (math.floor(down), math.ceil(down))
+            for w in (math.floor(across), math.ceil(across))
+        }
+        if h >= 1 and w >= 1 and h * w <= MAX_TOKENS
+    ]
+    return distances.count(min(distances, default=None)) > 1
+
+
 def grids():
     rng = random.Random(1)
     sizes = [(640, 480), (1920, 1080), (4000, 3000), (3024, 4032), (900, 10)]
@@ -39,8 +63,8 @@ def grids():
     ]
     out = []
     for width, height in sizes:
-        if width == height and width % TOKEN != 0:
-            continue  # A tie, which Python's set order decides.
+        if tied(width, height):
+            continue
         down, across = smart_resize(height, width, TOKEN, MAX_TOKENS)
         if down * across <= MAX_TOKENS * TOKEN * TOKEN:
             out.append([width, height, across // TOKEN, down // TOKEN])

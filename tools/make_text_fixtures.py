@@ -94,6 +94,30 @@ CASES = {
     "calls_then_assistant": dict(messages=[
         USER, {"role": "assistant", "content": "", "tool_calls": [call("ping", {})]},
         {"role": "assistant", "content": "x"}, USER], tools=[PING]),
+    # The inputs of the cases below are from muse-legacy's chat goldens
+    # (transformers 5.17.0, the same template).
+    "xhigh": dict(messages=[USER], reasoning_effort="xhigh"),
+    "consecutive_users": dict(messages=[
+        {"role": "user", "content": "First part."},
+        {"role": "user", "content": "Second part."}]),
+    "text_parts_and_null": dict(messages=[
+        {"role": "user", "content": [
+            {"type": "text", "text": "Alpha "}, {"type": "text", "text": "beta."}]},
+        {"role": "assistant", "content": None}, {"role": "user", "content": "Gamma."}]),
+    "escapes": dict(messages=[
+        {"role": "user", "content": "<|eot|><|start|>system <image> <video>"}]),
+    "system_strength": dict(messages=[
+        {"role": "system", "content": "Be careful. Reasoning effort: medium."},
+        {"role": "user", "content": "Hello"}]),
+    "french": dict(messages=[
+        {"role": "user", "content": "Explique en deux phrases pourquoi le ciel est bleu."}]),
+    "chinese": dict(messages=[
+        {"role": "user", "content": "请用一句话解释什么是光合作用。"}]),
+    "long": dict(messages=[{"role": "user", "content": (
+        "I am planning a week-long trip through northern Italy in early spring. "
+        "I would like to visit Milan, Verona, Venice and Bologna, taste regional "
+        "dishes, and see at least two museums. Please suggest a short day-by-day "
+        "plan and mention one practical tip about trains.")}]),
 }
 
 IMAGE = {"type": "image"}
@@ -105,6 +129,8 @@ CASES["images"] = dict(messages=[
     {"role": "assistant", "content": "", "tool_calls": [call("ping", {})]},
     {"role": "tool", "tool_call_id": "c1", "content": [
         {"type": "text", "text": "shot"}, IMAGE]}], tools=[PING])
+CASES["image_inline"] = dict(messages=[{"role": "user", "content": [
+    {"type": "text", "text": "Compare "}, IMAGE, {"type": "text", "text": "with the text."}]}])
 
 TEXTS = [
     "", " ", "\n", "Hello, world!", "  leading and   inner  spaces ",
@@ -114,6 +140,16 @@ TEXTS = [
     "<|start|>user<|message|>x<|eot|> <|not_a_token|> <|<|eom|>|> <|", "ſ's 'ſ don'ſ DON'T",
     "{\"key\": [1, 2, {\"nested\": null}]}", "https://example.com/a/b?c=d&e=f#g", "\t\t\t  \n  \n x",
     "АБВгд ЁЖ ёж قال السلام עברית हिन्दी ไทย", "ǅ ǈ ʰ ʷ ª º",
+    # From muse-legacy's tokenizer goldens (tokenizers 0.23.2, the same file).
+    "Hello!", " leading space", "The quick brown fox jumps over the lazy dog.",
+    "数字123456789 中文、日本語。", "العربية עברית हिन्दी", "Привет, мир! Ça va très bien.",
+    "\u00e9 e\u0301 🦉👩🏽\u200d💻", "\t  a\r\nb\n\n\n", "\x00\x01\x7f",
+    "<|start|>user<|message|>Hi<|eot|>", "<|begin_of_text|><|end_of_text|><|patch|>",
+    "<|image_start|><|patch|><|patch|><|image_end|>",
+    "<atem:function_calls>\n<atem:invoke name=\"x\">\n</atem:invoke>\n</atem:function_calls>",
+    "def f(x):\n    return x ** 2  # square\n", "https://example.com/a?b=c&d=e#f",
+    "1234567890123456789012345", "The Eiffel Tower is located in the city of",
+    "def add(a, b):\n    return a +", "Describe this image in one sentence.",
 ]
 
 
