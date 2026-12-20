@@ -9,6 +9,8 @@ images    shapes are seen, reused and told apart, with and without the drafter
 cache     a long prompt is reused from memory, and from disk after a restart
 long      facts hidden at eleven depths of a long text (--text) are found, with
           prompts of up to 260,000 tokens
+errors    bad requests get a 4xx and the server goes on; streamed replies equal
+          the others; a stop string cuts a reply; no protocol marker leaks
 
 Starts its own servers and stops only those.
 """
@@ -33,8 +35,35 @@ MATHS = ("Solve step by step: a train leaves at 9:40 at 84 km/h, another at "
          "second catch the first?")
 PROSE = "Write a short story about a lighthouse keeper who finds a letter."
 DIRECT = {"chat_template_kwargs": {"enable_thinking": False}}
+# Four prompts that no tuning here has seen, from muse-legacy-gufo-extension
+# (https://github.com/mecattaf/muse-legacy-gufo-extension/blob/v0.5.0/tools/
+# reference/prompts_holdout.json).
+HELD_OUT = {
+    "explanation": (
+        "Explain why bread crust goes soft in a sealed bag. Write three "
+        "sentences for a curious home baker, including one practical "
+        "suggestion."),
+    "Python": (
+        "Write a Python function first_duplicate(items) that returns the first "
+        "value encountered twice in a list of strings, or None if there is "
+        "none. Include two assertions. Return only code."),
+    "extraction": (
+        "Return a JSON array, without commentary, for these orders. Include "
+        "the fields id (string), units (integer), and shipped (boolean). "
+        "A31: 6 units sent. B19: 12 units queued. C54: 3 units sent. R08: 4 "
+        "units queued."),
+    "translation": (
+        "Translate into French, keeping the date and time unambiguous. Return "
+        "only the translation. The night train to Vienna leaves platform "
+        "seven at 23:40 on 3 March. The dining car closes shortly after "
+        "departure, but the conductor can bring breakfast to your "
+        "compartment."),
+}
+# Markers of the reply format. None of them belongs in a reply.
+MARKERS = "<|message|>", "<|eom|>", "<|start|>", "<|end|>", " to="
 
 failures = 0
+leaks = []
 
 
 def check(name, passed, detail=""):
@@ -42,6 +71,17 @@ def check(name, passed, detail=""):
     failures += not passed
     print(f"{'ok  ' if passed else 'FAIL'} {name}" +
           (f": {detail}" if detail and not passed else ""), flush=True)
+
+
+def answer(message, finish, usage):
+    """A reply, whether it was sent whole or in pieces."""
+    reply = {"message": message, "text": message.get("content") or "",
+             "thought": message.get("reasoning_content") or "",
+             "calls": message.get("tool_calls") or [], "finish": finish,
+             "usage": usage}
+    leaks.extend(marker for marker in MARKERS
+                 if marker in reply["text"] + reply["thought"])
+    return reply
 
 
 class Server:
@@ -69,24 +109,59 @@ class Server:
         self.process.terminate()
         self.process.wait()
 
-    def ask(self, messages, **options):
+    def request(self, messages, stream=False, **options):
+        """The response to a chat request, with whatever status it has."""
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
         body = {"messages": messages, "max_tokens": 600, "temperature": 0,
                 **options}
+        if stream:
+            body |= {"stream": True, "stream_options": {"include_usage": True}}
         request = urllib.request.Request(
             self.url + "/v1/chat/completions", json.dumps(body).encode(),
             {"Content-Type": "application/json"})
         try:
-            reply = json.load(urllib.request.urlopen(request, timeout=3600))
+            return urllib.request.urlopen(request, timeout=3600)
         except urllib.error.HTTPError as error:
-            sys.exit(f"{error.code}: {error.read().decode()[:600]}")
-        message = reply["choices"][0]["message"]
-        return {"message": message, "text": message.get("content") or "",
-                "thought": message.get("reasoning_content") or "",
-                "calls": message.get("tool_calls") or [],
-                "finish": reply["choices"][0]["finish_reason"],
-                "usage": reply["usage"]}
+            return error
+
+    def ask(self, messages, **options):
+        response = self.request(messages, **options)
+        if response.status != 200:
+            sys.exit(f"{response.status}: {response.read().decode()[:600]}")
+        reply = json.load(response)
+        choice = reply["choices"][0]
+        return answer(choice["message"], choice["finish_reason"],
+                      reply["usage"])
+
+    def stream(self, messages, **options):
+        """What `ask` returns, put together from the events of the reply."""
+        response = self.request(messages, stream=True, **options)
+        if response.status != 200:
+            sys.exit(f"{response.status}: {response.read().decode()[:600]}")
+        message = {"role": "assistant", "content": "", "reasoning_content": ""}
+        calls, finish, usage = {}, None, None
+        for line in response:
+            line = line.decode().strip()
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            event = json.loads(line[6:])
+            if "error" in event:
+                sys.exit(f"the stream failed: {event['error']}")
+            usage = event.get("usage") or usage
+            for choice in event["choices"]:
+                delta = choice["delta"]
+                for key in "content", "reasoning_content":
+                    message[key] += delta.get(key) or ""
+                for part in delta.get("tool_calls") or []:
+                    call = calls.setdefault(part["index"], {
+                        "id": part.get("id"), "type": "function",
+                        "function": {"name": "", "arguments": ""}})
+                    for key, value in part.get("function", {}).items():
+                        call["function"][key] += value
+                finish = choice["finish_reason"] or finish
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+        return answer(message, finish, usage)
 
     def together(self, *requests):
         replies = [None] * len(requests)
@@ -123,6 +198,8 @@ def drafting(args):
     for name, prompt in ("code", CODE), ("maths", MATHS), ("prose", PROSE):
         requests[f"{name}, greedy"] = prompt, DIRECT
         requests[f"{name}, sampled"] = prompt, {**DIRECT, **sampled}
+    for name, prompt in HELD_OUT.items():
+        requests[f"held out {name}, greedy"] = prompt, DIRECT
     requests["reasoning"] = MATHS, {"reasoning_effort": "low"}
     requests["JSON schema"] = "Give me five fictional people.", {
         **DIRECT, "response_format": schema(
@@ -142,7 +219,10 @@ def drafting(args):
         drafted = runs[0][name]
         speeds = [r["usage"]["completion_tokens_per_second"]
                   for r in (plain, drafted)]
-        check(f"{name}: {speeds[0]:.1f} tok/s plain, {speeds[1]:.1f} drafted",
+        usage = drafted["usage"]
+        check(f"{name}: {speeds[0]:.1f} tok/s plain, {speeds[1]:.1f} drafted, "
+              f"{usage['draft_tokens_accepted']} of {usage['draft_tokens']} "
+              "verified drafts accepted",
               (plain["text"], plain["thought"]) ==
               (drafted["text"], drafted["thought"]), "the replies differ")
 
@@ -340,6 +420,79 @@ def long(args):
             check(f"{length}: an absent one", "UNKNOWN" in said, said)
 
 
+def errors(args):
+    context = 4096
+    low = {"reasoning_effort": "low"}
+    capital = ("What is the capital of Italy, and which river crosses it? "
+               "One sentence.")
+    tools = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Current weather of a city",
+        "parameters": {"type": "object",
+                       "properties": {"city": {"type": "string"}},
+                       "required": ["city"]}}}]
+    kinds = {"plain": (capital, low),
+            "tools": ("What's the weather in Forlì?", {"tools": tools, **low}),
+            "JSON schema": ("Give me a fictional person.", {
+                "response_format": schema({"name": {"type": "string"},
+                                           "age": {"type": "integer"}}),
+                **low})}
+    fillers = {"a bad image": [{"role": "user", "content": [
+                   {"type": "image_url", "image_url": {
+                       "url": "data:image/png;base64,"
+                              + base64.b64encode(b"bad PNG").decode()}},
+                   {"type": "text", "text": "Describe it."}]}],
+               "a prompt longer than the context":
+                   " ".join(["context"] * (context + 512))}
+
+    def parts(reply):
+        calls = [(c["function"]["name"], c["function"]["arguments"])
+                 for c in reply["calls"]]
+        return (reply["text"], reply["thought"], calls,
+                reply["usage"]["completion_tokens"], reply["finish"])
+
+    for options in drafter(args), ():
+        label = "drafted" if options else "plain"
+        with Server(args, *options, context=context) as server:
+            for name, messages in fillers.items():
+                response = server.request(messages, max_tokens=8)
+                body = response.read().decode()
+                try:
+                    message = json.loads(body)["error"]["message"]
+                except (ValueError, KeyError, TypeError):
+                    message = ""
+                check(f"{label}: {name} is refused, with a message",
+                      400 <= response.status < 500 and message,
+                      (response.status, body[:300]))
+                response = server.request("Hi", max_tokens=8)
+                check(f"{label}: the next request after {name} is served",
+                      response.status == 200, (response.status,
+                                               response.read()[:300]))
+            for name, (prompt, more) in kinds.items():
+                whole = server.ask(prompt, **more)
+                pieces = server.stream(prompt, **more)
+                check(f"{label}: {name}, streamed and whole replies are the "
+                      f"same, {whole['usage']['completion_tokens']} tokens, "
+                      f"finish {whole['finish']}",
+                      parts(whole) == parts(pieces),
+                      (parts(whole), parts(pieces)))
+            control = server.ask("Name six rivers of Europe, one per line.",
+                                 **DIRECT)
+            words = [w for w in control["text"].split() if w.isalpha()]
+            stop = words[len(words) // 2] if len(words) > 3 else ""
+            check(f"{label}: a reply to cut, "
+                  f"{control['usage']['completion_tokens']} tokens",
+                  stop and control["finish"] == "stop", control)
+            if stop:
+                cut = control["text"].partition(stop)[0]
+                for how, send in (("whole", server.ask),
+                                  ("streamed", server.stream)):
+                    r = send("Name six rivers of Europe, one per line.",
+                             stop=[stop], **DIRECT)
+                    check(f"{label}: stop {stop!r} cuts a {how} reply",
+                          r["text"] == cut and r["finish"] == "stop",
+                          (r["text"], r["finish"], cut))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -351,11 +504,12 @@ def main():
     parser.add_argument("--lengths", type=int, nargs="+",
                         default=[16000, 64000, 128000, 250000])
     checks = {"drafting": drafting, "chat": chat, "images": images,
-              "cache": cache, "long": long}
+              "cache": cache, "long": long, "errors": errors}
     parser.add_argument("checks", nargs="+", choices=checks)
     args = parser.parse_args()
     for name in args.checks:
         checks[name](args)
+    check("no protocol marker in any reply", not leaks, sorted(set(leaks)))
     sys.exit(failures != 0)
 
 
