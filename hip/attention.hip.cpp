@@ -389,6 +389,60 @@ __global__ void __launch_bounds__(kThreads)
     a.out[at + i] = value[i] / sum * Sigmoid(a.gate[at + i]);
 }
 
+/// One block per row (kv_heads == 2, 4096 dims = 16 groups of 256): merges
+/// segments for both KV heads and fuses QuantizeActivationRows in one launch.
+__global__ void __launch_bounds__(kThreads)
+    MergeQuantizeKernel(AttentionArgs a, std::uint32_t segments) {
+  __shared__ float scratch[kWaves];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t wave = threadIdx.x / kLanes;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::uint32_t head = wave * 2 + lane / 16;
+  const std::uint32_t dim = (lane % 16) * 8;
+  float values[2][8];
+  float top = 0.0F;
+#pragma unroll
+  for (std::uint32_t kv = 0; kv < 2; ++kv) {
+    const float* in =
+        a.partials + std::size_t{row * 2 + kv} * segments * kPartialFloats;
+    float best = -INFINITY;
+    for (std::uint32_t s = 0; s < segments; ++s)
+      best = fmaxf(best, in[std::size_t{s} * kPartialFloats + head]);
+    float sum = 0.0F;
+    float acc[8] = {};
+    for (std::uint32_t s = 0; s < segments; ++s) {
+      const float* part = in + std::size_t{s} * kPartialFloats;
+      const float part_sum = part[kShare + head];
+      if (part_sum == 0.0F)
+        continue;
+      const float weight = __builtin_amdgcn_exp2f(part[head] - best);
+      sum = fmaf(part_sum, weight, sum);
+#pragma unroll
+      for (std::uint32_t i = 0; i < 8; ++i)
+        acc[i] = fmaf(part[kPartialHead + head * kHeadDim + dim + i], weight,
+                      acc[i]);
+    }
+    const std::size_t at =
+        (std::size_t{row * 2 + kv} * kShare + head) * kHeadDim + dim;
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const float v = acc[i] / sum * Sigmoid(a.gate[at + i]);
+      values[kv][i] = v;
+      top = fmaxf(top, fabsf(v));
+    }
+  }
+  const float scale = ActivationScale(BlockMax(top, scratch));
+  if (threadIdx.x == 0)
+    a.out_act.scale[row] = scale;
+  constexpr std::uint32_t kCols = 2 * kShare * kHeadDim;  // 4096
+  constexpr std::uint32_t kGroups = kCols / kGroup;       // 16
+#pragma unroll
+  for (std::uint32_t kv = 0; kv < 2; ++kv)
+    StoreActivationGroup(values[kv], scale, kv * kWaves + wave,
+                         a.out_act.codes + std::size_t{row} * (kCols / 4),
+                         a.out_act.sums + std::size_t{row} * kGroups);
+}
+
 /// Block (row group of 8, kv head): all 8 waves share each 16-key K/V tile
 /// through double-buffered LDS, reducing global KV reads by 8x during prefill.
 template<bool kPacked>
@@ -502,7 +556,11 @@ void Attention(const AttentionArgs& a, hipStream_t stream) {
         a, first, segments);
   }
   CheckLaunch("Attention partials");
-  MergeKernel<<<a.rows * a.kv_heads, kThreads, 0, stream>>>(a, segments);
+  if (a.out_act.codes != nullptr && a.kv_heads == 2) {
+    MergeQuantizeKernel<<<a.rows, kThreads, 0, stream>>>(a, segments);
+  } else {
+    MergeKernel<<<a.rows * a.kv_heads, kThreads, 0, stream>>>(a, segments);
+  }
   CheckLaunch("Attention merge");
 }
 

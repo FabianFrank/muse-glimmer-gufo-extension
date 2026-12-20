@@ -25,6 +25,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E18 | Packed INT4 storage of global layers' KV cache (32-dim groups, 20 B vs 64 B) | global 1-row attention at 32,768: 2.10 → 1.27 ms (-39.5%); 8-row 71.6 → 71.4 ms; KV memory 3.8 → 1.34 GB at 262k; bit-exact | retained |
 | E19 | Copy verified logits into `session.logits` once per step instead of per accepted token | removes up to 15 × 808 KB CPU copies per verify step (~1.5 ms at 16 rows); all 15 `check_serving.py drafting` checks identical | retained |
 | E20 | Drafter: split-K `BrainKernel`, 4-way split `TopCandidates`, fused `Convolve` kernels | draft busy 11.22 → 10.67 ms (-4.9%); ABBA wall 11.60 → 11.25 ms (-3.0%) | retained |
+| E21 | Fuse `MergeKernel` + `QuantizeActivationRows` and pair `FuseDraft` K/V projections | decode dispatches 602 → 548; 16-row forward at depth 2,048: 71.2 → 70.8 ms; bit-exact | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -496,3 +497,24 @@ December 20, 2026. Three under-occupied or unfused parts of a single-block draft
 ABBA (`muse_glimmer_draft_probe ... trace 2048`): before 11.5 and 11.7 ms (mean
 11.60), after 11.2 and 11.3 ms (mean 11.25, -0.35 ms / -3.0%).
 `muse_glimmer_drafter_test` passes (18 of 18 best chains equal).
+
+## E21: fuse attention merge with activation quantization and pair drafter K/V projections
+
+December 20, 2026. Decode forwards previously ran 602 launches per step with
+2.38 ms of inter-kernel gaps (`rocprofv3`). Two fusions cut 54 launches:
+
+- **`MergeQuantizeKernel`** (`hip/attention.hip.cpp`): one 256-thread block per
+  row merges both KV heads (4,096 dims = 16 groups of 256, matching
+  `StoreActivationGroup`'s wave/lane layout) and writes INT8 `act_` directly,
+  removing all 52 `QuantizeActivationRows(attn_)` launches and eliminating
+  writes/reads of FP32 `attn_`.
+- **Paired `FuseDraft` K/V** (`hip/executor.cpp`): launches pairs of drafter
+  layers' K and V projections together (4 matrices = 32 blocks instead of 16,
+  using the already-allocated `fused_` and `fused_part_` scratch), removing 2
+  `GemvKernel` launches.
+
+`rocprofv3` trace at depth 2,048: dispatches drop from 602 to 548, inter-kernel
+gap drops from 2.38 to 2.28 ms, 8-row forward drops from 69.0 to 68.7 ms, and
+16-row forward drops from 71.2 to 70.8 ms (0 scratch spills). All 13
+`muse_glimmer` tests and `muse_glimmer_draft_probe ... exact` pass (0 of 310
+positions differ at widths 1, 2, 5, 13 and 16).

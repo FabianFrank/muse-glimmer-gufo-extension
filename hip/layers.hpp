@@ -150,6 +150,10 @@ struct AttentionArgs {
   std::uint32_t window;
   /// Must not change between calls whose rows should agree.
   KeySegments segments;
+  /// When non-null (for up to kMaxGemvRows rows and 2 KV heads), MergeKernel
+  /// fuses QuantizeActivationRows directly into `out_act` instead of writing
+  /// FP32 `out`.
+  DeviceActivations out_act{};
 };
 /// Up to kMaxGemvRows rows split their keys into partials, and a row's result
 /// does not depend on the batch. Longer batches take one pass per row.

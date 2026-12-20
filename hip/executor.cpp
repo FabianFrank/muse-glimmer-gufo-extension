@@ -203,6 +203,11 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
   Project({{w.q, q_}, {w.k, k_}, {w.v, v_}, {w.attn_gate, attn_gate_}}, act_,
           rows, stream_);
   std::size_t row = 0;
+  bool fused_quantize = c.num_kv_heads == 2;
+  for (const Run& run : runs) {
+    if (run.rows > kMaxGemvRows)
+      fused_quantize = false;
+  }
   for (const Run& run : runs) {
     const KvView& view = run.cache->layers[index];
     std::uint16_t* const q = q_half_ + row * c.QDim();
@@ -222,6 +227,12 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                       .turns = w.turns,
                       .int4_kv = !sliding},
                      stream_);
+    DeviceActivations run_act{};
+    if (fused_quantize) {
+      run_act = {.codes = act_.codes + row * (c.QDim() / 4),
+                 .sums = act_.sums + row * (c.QDim() / kGroupSize),
+                 .scale = act_.scale + row};
+    }
     Attention({.q = q,
                .gate = attn_gate_ + row * c.QDim(),
                .cache = view,
@@ -231,11 +242,13 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                .kv_heads = c.num_kv_heads,
                .first_position = run.first_position,
                .window = sliding ? c.sliding_window : 0,
-               .segments = sliding ? kSlidingSegments : kGlobalSegments},
+               .segments = sliding ? kSlidingSegments : kGlobalSegments,
+               .out_act = run_act},
               stream_);
     row += run.rows;
   }
-  QuantizeActivationRows(attn_, act_, rows, c.QDim(), stream_);
+  if (!fused_quantize)
+    QuantizeActivationRows(attn_, act_, rows, c.QDim(), stream_);
   Project({{w.o, hidden_}}, act_, rows, stream_);
   AddNormArgs norm{.x = x_,
                    .add = hidden_,
@@ -280,18 +293,18 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                    .rows = rows,
                    .cols = c.hidden_size},
                   stream_);
-  float* const keys = fused_;
-  float* const values = fused_part_;
-  for (std::size_t i = 0; i < draft_->layers.size(); ++i) {
-    const DraftLayer& w = draft_->layers[i];
-    Project({{w.k, keys}, {w.v, values}}, draft_act_, rows, stream_);
+  const std::size_t kv_dim = c.KvDim();
+  const std::size_t buf_width = std::max<std::size_t>(c.hidden_size, kv_dim);
+  const auto prepare_draft = [&](std::size_t layer_idx, const float* k_buf,
+                                 const float* v_buf) {
+    const DraftLayer& w = draft_->layers[layer_idx];
     std::size_t row = 0;
     for (const Run& run : runs) {
       PrepareAttention({.q = nullptr,
-                        .k = keys + row * c.KvDim(),
-                        .v = values + row * c.KvDim(),
+                        .k = k_buf + row * kv_dim,
+                        .v = v_buf + row * kv_dim,
                         .q_out = nullptr,
-                        .cache = run.cache->draft[i],
+                        .cache = run.cache->draft[layer_idx],
                         .rows = run.rows,
                         .heads = 0,
                         .kv_heads = c.num_kv_heads,
@@ -304,6 +317,27 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                         .int4_kv = false},
                        stream_);
       row += run.rows;
+    }
+  };
+  const bool pair_kv = 2 * kv_dim <= buf_width;
+  for (std::size_t i = 0; i < draft_->layers.size();) {
+    if (pair_kv && i + 1 < draft_->layers.size()) {
+      const DraftLayer& w0 = draft_->layers[i];
+      const DraftLayer& w1 = draft_->layers[i + 1];
+      float* const k0 = fused_;
+      float* const v0 = fused_ + std::size_t{rows} * kv_dim;
+      float* const k1 = fused_part_;
+      float* const v1 = fused_part_ + std::size_t{rows} * kv_dim;
+      Project({{w0.k, k0}, {w0.v, v0}, {w1.k, k1}, {w1.v, v1}}, draft_act_,
+              rows, stream_);
+      prepare_draft(i, k0, v0);
+      prepare_draft(i + 1, k1, v1);
+      i += 2;
+    } else {
+      const DraftLayer& w = draft_->layers[i];
+      Project({{w.k, fused_}, {w.v, fused_part_}}, draft_act_, rows, stream_);
+      prepare_draft(i, fused_, fused_part_);
+      ++i;
     }
   }
 }
