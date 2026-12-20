@@ -64,6 +64,44 @@ This shows that the model finds and uses what is in the prompt, not that its
 logits are as exact there as at 32,768 tokens. Every question after the first
 reuses the text from the prompt cache, so that is checked too.
 
+## Segments of 0.1.0 and after
+
+E14 changed the order in which attention adds its keys after position 8,192.
+Both orders decoded the same 2,048 tokens at each depth, 16 at a time, after the
+same prompt passes ([output](artifacts/2026-12-20-segments/quality.txt)). The last
+column is the change in nats per token with its 95% interval; negative is better.
+
+| Text | Depth | PPL, 0.1.0 | PPL, now | Change |
+| --- | ---: | ---: | ---: | ---: |
+| English novel | 8,192 | 7.803 | 7.830 | +0.0035 ± 0.0085 |
+| English novel | 32,768 | 7.791 | 7.777 | -0.0019 ± 0.0092 |
+| English novel | 65,536 | 7.911 | 7.920 | +0.0011 ± 0.0122 |
+| English novel | 131,072 | 7.036 | 6.951 | -0.0121 ± 0.0087 |
+| English novel | 196,608 | 8.224 | 8.189 | -0.0043 ± 0.0112 |
+| English novel | 247,808 | 7.721 | 7.694 | -0.0034 ± 0.0118 |
+| English novel | All six | 7.739 | 7.717 | -0.0028 ± 0.0042 |
+| Source code | 8,192 | 2.392 | 2.395 | +0.0010 ± 0.0103 |
+| Source code | 32,768 | 1.486 | 1.482 | -0.0024 ± 0.0089 |
+| Source code | 65,536 | 1.492 | 1.493 | +0.0008 ± 0.0083 |
+| Source code | 131,072 | 1.997 | 1.982 | -0.0075 ± 0.0139 |
+| Source code | 196,608 | 1.409 | 1.405 | -0.0027 ± 0.0058 |
+| Source code | 247,808 | 1.665 | 1.659 | -0.0031 ± 0.0091 |
+| Source code | All six | 1.708 | 1.704 | -0.0023 ± 0.0039 |
+
+The two are 0.023 and 0.015 (mean KL) from each other, and each is as far from
+the prompt passes. The comparisons with transformers above are from before E14 and
+were not repeated.
+
+`tools/check_serving.py long`, with one more question per code, the warehouse it
+belongs to ([output](artifacts/2026-12-20-segments/long.txt)):
+
+| Prompt | Version | Each code | Its warehouse | All in order | Sum, absent one |
+| --- | --- | ---: | ---: | --- | --- |
+| Gufo's documentation, 119,076 tokens | 0.1.0 | 10/11 | 11/11 | Right | Right |
+| The same | Now | 10/11, the same one wrong | 11/11 | One left out | Right |
+| *War and Peace*, 126,882 tokens | Now | 11/11 | 11/11 | Right | Right |
+| The same, 247,443 tokens | Now | 11/11 | 11/11 | Right | Right |
+
 ## Serving
 
 `tools/check_serving.py` on the released weights:

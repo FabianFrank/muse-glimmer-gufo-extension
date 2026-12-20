@@ -5,6 +5,13 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+### Performance
+
+* **attention:** long prompts decode faster: at 262,000 tokens a forward takes
+  10% less time for one token and 17% less for 16, as drafting uses. With
+  `--context 1048576`, short prompts are no longer 3% slower. Replies to prompts
+  beyond 8,192 tokens can be worded differently than in 0.1.0.
+
 ## 0.1.0 (2026-12-20)
 
 First release. Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs

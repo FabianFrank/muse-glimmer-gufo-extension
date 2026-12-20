@@ -42,9 +42,10 @@ __global__ void __launch_bounds__(kThreads)
   const std::uint32_t kv = task / a.rows % a.kv_heads;
   const std::uint32_t index = task / a.rows / a.kv_heads;
   const std::uint32_t position = a.first_position + row;
-  const std::uint32_t start = (first_segment + index) * a.segment;
+  const std::uint32_t start = a.segments.Start(first_segment + index);
+  const std::uint32_t end = a.segments.Start(first_segment + index + 1);
   const std::uint32_t from = max(FirstKey(a, position), start);
-  const std::uint32_t to = min(position + 1, start + a.segment);
+  const std::uint32_t to = min(position + 1, end);
   float* out =
       a.partials + ((std::size_t{row} * a.kv_heads + kv) * segments + index) *
                        kPartialFloats;
@@ -135,9 +136,9 @@ void Attention(const AttentionArgs& a, hipStream_t stream) {
   const std::uint32_t oldest = a.window != 0 && a.first_position + 1 > a.window
                                    ? a.first_position + 1 - a.window
                                    : 0;
-  const std::uint32_t first = oldest / a.segment;
+  const std::uint32_t first = a.segments.Of(oldest);
   const std::uint32_t segments =
-      (a.first_position + a.rows - 1) / a.segment - first + 1;
+      a.segments.Of(a.first_position + a.rows - 1) - first + 1;
   const std::uint32_t tasks = a.rows * a.kv_heads * segments;
   PartialKernel<<<(tasks + kWaves - 1) / kWaves, kThreads, 0, stream>>>(
       a, first, segments);
@@ -148,8 +149,8 @@ void Attention(const AttentionArgs& a, hipStream_t stream) {
 
 std::size_t AttentionPartialFloats(std::uint32_t kv_heads,
                                    std::uint32_t max_keys,
-                                   std::uint32_t segment) {
-  return std::size_t{kMaxGemvRows} * kv_heads * (max_keys / segment + 2) *
+                                   const KeySegments& segments) {
+  return std::size_t{kMaxGemvRows} * kv_heads * (segments.Of(max_keys) + 2) *
          kPartialFloats;
 }
 

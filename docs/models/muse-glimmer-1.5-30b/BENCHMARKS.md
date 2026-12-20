@@ -46,6 +46,10 @@ bench`):
 
 Computing the drafter's context adds about 1 ms to a forward.
 
+These are from before E14, which made forwards at 262,000 tokens 10% (1 row) to
+17% (16 rows) faster; its table in [EXPERIMENTS.md](EXPERIMENTS.md) goes to
+1,000,000 tokens.
+
 ## Long prompts, served
 
 `tools/check_serving.py long`, with drafting, measured before E8. A question after the first reuses

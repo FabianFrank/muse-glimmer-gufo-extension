@@ -1,0 +1,40 @@
+logits, plain, width  1: 0 of 320 positions differ
+logits, plain, width  2: 0 of 320 positions differ
+logits, plain, width  5: 0 of 320 positions differ
+logits, plain, width 13: 0 of 320 positions differ
+logits, plain, width 16: 0 of 320 positions differ
+logits, drafting, width  1: 0 of 320 positions differ
+logits, drafting, width  2: 0 of 320 positions differ
+logits, drafting, width  5: 0 of 320 positions differ
+logits, drafting, width 13: 0 of 320 positions differ
+logits, drafting, width 16: 0 of 320 positions differ
+by layer, plain, width  1: 0 of 320 positions differ
+by layer, plain, width  2: 0 of 320 positions differ
+by layer, plain, width  5: 0 of 320 positions differ
+by layer, plain, width 13: 0 of 320 positions differ
+by layer, plain, width 16: 0 of 320 positions differ
+by layer, drafting, width  1: 0 of 320 positions differ
+by layer, drafting, width  2: 0 of 320 positions differ
+by layer, drafting, width  5: 0 of 320 positions differ
+by layer, drafting, width 13: 0 of 320 positions differ
+by layer, drafting, width 16: 0 of 320 positions differ
+logits, plain, width  1: 0 of 320 positions differ
+logits, plain, width  2: 0 of 320 positions differ
+logits, plain, width  5: 0 of 320 positions differ
+logits, plain, width 13: 0 of 320 positions differ
+logits, plain, width 16: 0 of 320 positions differ
+logits, drafting, width  1: 0 of 320 positions differ
+logits, drafting, width  2: 0 of 320 positions differ
+logits, drafting, width  5: 0 of 320 positions differ
+logits, drafting, width 13: 0 of 320 positions differ
+logits, drafting, width 16: 0 of 320 positions differ
+by layer, plain, width  1: 0 of 320 positions differ
+by layer, plain, width  2: 0 of 320 positions differ
+by layer, plain, width  5: 0 of 320 positions differ
+by layer, plain, width 13: 0 of 320 positions differ
+by layer, plain, width 16: 0 of 320 positions differ
+by layer, drafting, width  1: 0 of 320 positions differ
+by layer, drafting, width  2: 0 of 320 positions differ
+by layer, drafting, width  5: 0 of 320 positions differ
+by layer, drafting, width 13: 0 of 320 positions differ
+by layer, drafting, width 16: 0 of 320 positions differ

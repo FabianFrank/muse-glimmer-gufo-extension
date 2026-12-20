@@ -114,7 +114,7 @@ private:
   const DeviceModel& model_;
   const DraftModel* draft_;
   Tap tap_;
-  std::uint32_t max_rows_, max_logit_rows_, max_context_, segment_;
+  std::uint32_t max_rows_, max_logit_rows_, max_context_;
   std::uint32_t last_rows_{0}, last_logit_rows_{0};
   hipStream_t stream_{nullptr};
   void* scratch_{nullptr};
