@@ -26,6 +26,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E19 | Copy verified logits into `session.logits` once per step instead of per accepted token | removes up to 15 × 808 KB CPU copies per verify step (~1.5 ms at 16 rows); all 15 `check_serving.py drafting` checks identical | retained |
 | E20 | Drafter: split-K `BrainKernel`, 4-way split `TopCandidates`, fused `Convolve` kernels | draft busy 11.22 → 10.67 ms (-4.9%); ABBA wall 11.60 → 11.25 ms (-3.0%) | retained |
 | E21 | Fuse `MergeKernel` + `QuantizeActivationRows` and pair `FuseDraft` K/V projections | decode dispatches 602 → 548; 16-row forward at depth 2,048: 71.2 → 70.8 ms; bit-exact | retained |
+| E22 | Reduced draft LM head (first 98,304 BPE rows + 256 special rows, no session table) | draft 10.9 → 9.5 ms, but missed tokens hurt net served tok/s (JSON schema 88.1 → 74.1, code sampled 58.4 → 55.7) | rejected |
 
 ## E1: INT8 activations in the drafter
 
@@ -518,3 +519,20 @@ gap drops from 2.38 to 2.28 ms, 8-row forward drops from 69.0 to 68.7 ms, and
 16-row forward drops from 71.2 to 70.8 ms (0 scratch spills). All 13
 `muse_glimmer` tests and `muse_glimmer_draft_probe ... exact` pass (0 of 310
 positions differ at widths 1, 2, 5, 13 and 16).
+
+## E22: reduced draft LM head without a per-session token table
+
+December 20, 2026. The drafter's `lm_head` (`202,048 × 6,656` INT4) takes 3.06
+ms of a 10.9 ms draft. In `tokenizer.json`, token IDs `0..199,999` are ordered
+by BPE merge rank (with `0..98,303` covering 96.3–97.3% of text/code tokens)
+and all 15 active special tokens lie in `199,936..200,191`. Scoring only those
+98,560 rows cut draft time from 10.9 to 9.5 ms (-12.8%), and improved
+high-frequency replies (held-out Python 159.0 → 162.5 tok/s, held-out
+extraction 190.0 → 194.1).
+
+However, without a per-session table of later token IDs seen in the prompt and
+history, the missing 3% of domain/identifier/schema tokens broke draft chains
+and reduced net served throughput on most prompts (`tools/check_serving.py
+drafting`, E21 → E22): code greedy 80.1 → 79.2, code sampled 58.4 → 55.7,
+maths greedy 81.2 → 77.8, maths sampled 74.3 → 71.9, JSON schema 88.1 → 74.1
+tok/s. Rejected; a reduced draft head needs a dynamic per-session token table.
