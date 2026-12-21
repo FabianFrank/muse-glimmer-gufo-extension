@@ -3,6 +3,14 @@
 Notable user-facing changes are recorded here. Versions follow `version` in
 [extension.json](extension.json).
 
+## Unreleased
+
+### Bug Fixes
+
+* **tools:** a call the model writes as `bash.bash`, using the tool's name as
+  its namespace, reaches the client as `bash`. It was dropped before, which
+  ended the turn without a tool call.
+
 ## 0.2.0 (2026-12-21)
 
 Built on Gufo `v0.44.0` (`6162ae2`, API 0.3.122); needs extension API 0.3.116
