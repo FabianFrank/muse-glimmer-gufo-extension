@@ -63,8 +63,12 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
     place(act_.codes, rows * widest / 4);
     place(act_.sums, rows * widest / kGroupSize);
     place(act_.scale, rows);
-    if (!c.qat_rounding)
+    if (!c.qat_rounding) {
       place(xn_, rows * c.hidden_size);
+      place(q8_act_.codes, rows * widest / 4);
+      place(q8_act_.scales, rows * widest / 32);
+      place(q8_act_.sums, rows * widest / 32);
+    }
     place(logits_, std::size_t{max_logit_rows_} * c.vocab_size);
     place(partials_,
           std::max(AttentionPartialFloats(c.num_kv_heads, max_context_,
@@ -208,9 +212,9 @@ void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
   const Config& c = model_.config;
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
-  // xn_ holds the normalized attention input.
+  // xn_ and q8_act_ hold the normalized attention input.
   ProjectGgml({{w.gq, q_}, {w.gk, k_}, {w.gv, v_}, {w.gattn_gate, attn_gate_}},
-              xn_, rows, stream_);
+              xn_, rows, stream_, &q8_act_);
   std::size_t row = 0;
   for (const Run& run : runs) {
     const KvView& view = run.cache->layers[index];
@@ -255,11 +259,13 @@ void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
                    .out = {},
                    .rows = rows,
                    .cols = c.hidden_size,
-                   .out_float = xn_};
+                   .out_float = xn_,
+                   .out_q8 = q8_act_};
   AddNormQuantize(norm, stream_);
-  ProjectGgml({{w.gffn_gate, gate_}, {w.gffn_up, up_}}, xn_, rows, stream_);
-  SwiGluFloat(gate_, up_, gate_, std::size_t{rows} * c.ffn_size, stream_);
-  ProjectGgml(w.gffn_down, gate_, hidden_, rows, stream_);
+  ProjectGgml({{w.gffn_gate, gate_}, {w.gffn_up, up_}}, xn_, rows, stream_,
+              &q8_act_);
+  SwiGluQ8(gate_, up_, gate_, q8_act_, rows, c.ffn_size, stream_);
+  ProjectGgml(w.gffn_down, gate_, hidden_, rows, stream_, &q8_act_);
   norm.add_gain = w.post_ffn_norm;
   norm.gain = index + 1 < c.num_layers ? model_.layers[index + 1].attn_norm
                                        : model_.output_norm;
@@ -495,7 +501,8 @@ bool Executor::Forward(std::span<const Run> runs,
                    .out = act_,
                    .rows = rows,
                    .cols = c.hidden_size,
-                   .out_float = c.qat_rounding ? nullptr : xn_},
+                   .out_float = c.qat_rounding ? nullptr : xn_,
+                   .out_q8 = c.qat_rounding ? Q8Activations{} : q8_act_},
                   stream_);
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     Layer(runs, i, rows);
@@ -526,9 +533,13 @@ void Executor::Logits(std::uint32_t first_row, std::uint32_t rows) {
     return;
   const std::size_t skip = first_row;
   if (!c.qat_rounding) {
-    // xn_ holds the normalized output rows.
+    // xn_ and q8_act_ hold the normalized output rows.
+    const Q8Activations q8_slice{
+        .codes = q8_act_.codes + skip * (c.hidden_size / 4),
+        .scales = q8_act_.scales + skip * (c.hidden_size / 32),
+        .sums = q8_act_.sums + skip * (c.hidden_size / 32)};
     ProjectGgml(model_.glm_head, xn_ + skip * c.hidden_size, logits_, rows,
-                stream_);
+                stream_, &q8_slice);
     CapLogits(logits_, std::size_t{rows} * c.vocab_size, c.output_multiplier,
               c.final_logit_softcap, stream_);
     return;

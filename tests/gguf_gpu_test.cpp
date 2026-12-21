@@ -128,16 +128,37 @@ void TestProjections() {
     const std::size_t row_bytes = gufo::core::EncodedSizeBytes(type, kCols);
     const std::size_t unit_bytes = rocm::GgmlRowBytes(ToKind(type), 256);
     CHECK(row_bytes == rocm::GgmlRowBytes(ToKind(type), kCols));
-    std::vector<std::uint8_t> w_grouped(w_host.size());
-    rocm::GroupRows(w_host.data(), w_grouped.data(), kRows, kCols / 256,
-                    unit_bytes);
-
+    const bool split_hdr = (type == GgmlType::kQ4_K || type == GgmlType::kQ5_K);
     std::uint8_t* w_dev = nullptr;
-    HipCheck(hipMalloc(&w_dev, w_grouped.size()));
-    HipCheck(hipMemcpy(w_dev, w_grouped.data(), w_grouped.size(),
-                       hipMemcpyHostToDevice));
-    const rocm::DeviceGgml w{
-        .rows = kRows, .cols = kCols, .kind = ToKind(type), .data = w_dev};
+    std::uint8_t* meta_dev = nullptr;
+    if (split_hdr) {
+      constexpr std::size_t kHdr = 16;
+      const std::size_t payload_bytes = unit_bytes - kHdr;
+      const std::size_t units = kCols / 256;
+      std::vector<std::uint8_t> p_grouped(std::size_t{kRows} * units *
+                                          payload_bytes);
+      std::vector<std::uint8_t> h_grouped(std::size_t{kRows} * units * kHdr);
+      rocm::GroupSplitRows(w_host.data(), p_grouped.data(), h_grouped.data(),
+                           kRows, units, unit_bytes, kHdr);
+      HipCheck(hipMalloc(&w_dev, p_grouped.size()));
+      HipCheck(hipMalloc(&meta_dev, h_grouped.size()));
+      HipCheck(hipMemcpy(w_dev, p_grouped.data(), p_grouped.size(),
+                         hipMemcpyHostToDevice));
+      HipCheck(hipMemcpy(meta_dev, h_grouped.data(), h_grouped.size(),
+                         hipMemcpyHostToDevice));
+    } else {
+      std::vector<std::uint8_t> w_grouped(w_host.size());
+      rocm::GroupRows(w_host.data(), w_grouped.data(), kRows, kCols / 256,
+                      unit_bytes);
+      HipCheck(hipMalloc(&w_dev, w_grouped.size()));
+      HipCheck(hipMemcpy(w_dev, w_grouped.data(), w_grouped.size(),
+                         hipMemcpyHostToDevice));
+    }
+    const rocm::DeviceGgml w{.rows = kRows,
+                             .cols = kCols,
+                             .kind = ToKind(type),
+                             .data = w_dev,
+                             .meta = meta_dev};
 
     // CPU reference (per-32-element Q8_1 activations for INT8-WMMA formats,
     // exact FP32 otherwise).
@@ -220,6 +241,8 @@ void TestProjections() {
     }
 
     HipCheck(hipFree(w_dev));
+    if (meta_dev != nullptr)
+      HipCheck(hipFree(meta_dev));
   }
 
   HipCheck(hipStreamDestroy(stream));

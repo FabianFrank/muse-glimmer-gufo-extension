@@ -129,6 +129,7 @@ private:
   std::uint16_t* q_half_{nullptr};
   float *gate_{nullptr}, *up_{nullptr}, *logits_{nullptr};
   float* xn_{nullptr};  ///< GGUF: the normalized input of a projection
+  Q8Activations q8_act_{};
   DeviceActivations act_;
   float *fused_{nullptr}, *fused_part_{nullptr};
   DeviceActivations draft_act_;

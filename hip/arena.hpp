@@ -72,13 +72,60 @@ public:
     return out;
   }
   /// A GGUF matrix in GroupRows order, for ProjectGgml.
+  /// For Q4_K and Q5_K, splits the 16-byte block headers into `out.meta` and
+  /// the 128-/160-byte payloads into `out.data` (zero extra memory).
   DeviceGgml Add(const GgmlMatrix& m) {
     DeviceGgml out{.rows = m.rows, .cols = m.cols, .kind = KindOf(m.type)};
     if (GgmlRowBytes(out.kind, m.cols) != m.RowBytes())
       throw std::runtime_error("weight upload: unexpected GGML row size");
+    const std::size_t units = m.cols / kGroupSize;
     const std::size_t unit = GgmlRowBytes(out.kind, kGroupSize);
+    if (out.kind == GgmlKind::kQ4_K || out.kind == GgmlKind::kQ5_K) {
+      constexpr std::size_t kHdr = 16;
+      const std::size_t payload = unit - kHdr;
+      const std::size_t p_bytes = std::size_t{m.rows} * units * payload;
+      const std::size_t h_bytes = std::size_t{m.rows} * units * kHdr;
+      std::uint8_t* const p_at = base_ == nullptr ? nullptr : base_ + size_;
+      size_ += (p_bytes + 255) / 256 * 256;
+      std::uint8_t* const h_at = base_ == nullptr ? nullptr : base_ + size_;
+      size_ += (h_bytes + 255) / 256 * 256;
+      if (p_at != nullptr) {
+        const std::size_t row_bytes = units * unit;
+        const std::size_t p_row = units * payload;
+        const std::size_t h_row = units * kHdr;
+        constexpr std::size_t kThreads = 16;
+        const std::size_t share =
+            std::max<std::size_t>(
+                1, kStageBytes / kThreads / (row_bytes * kRowGroup)) *
+            kRowGroup;
+        std::vector<std::uint8_t> hdr_stage;
+        for (std::size_t first = 0; first < m.rows; first += share * kThreads) {
+          const std::size_t rows = std::min(share * kThreads, m.rows - first);
+          stage_.resize(std::max(stage_.size(), rows * p_row));
+          hdr_stage.resize(std::max(hdr_stage.size(), rows * h_row));
+          {
+            std::vector<std::jthread> workers;
+            for (std::size_t r = 0; r < rows; r += share) {
+              workers.emplace_back([=, &hdr_stage, this] {
+                GroupSplitRows(m.data + (first + r) * row_bytes,
+                               stage_.data() + r * p_row,
+                               hdr_stage.data() + r * h_row,
+                               std::min(share, rows - r), units, unit, kHdr);
+              });
+            }
+          }
+          Check(hipMemcpy(p_at + first * p_row, stage_.data(), rows * p_row,
+                          hipMemcpyHostToDevice));
+          Check(hipMemcpy(h_at + first * h_row, hdr_stage.data(), rows * h_row,
+                          hipMemcpyHostToDevice));
+        }
+      }
+      out.data = p_at;
+      out.meta = h_at;
+      return out;
+    }
     out.data = static_cast<const std::uint8_t*>(
-        AddGrouped(m.data, m.rows, m.cols / kGroupSize, unit));
+        AddGrouped(m.data, m.rows, units, unit));
     return out;
   }
   /// A GGUF matrix in the file's order, for EmbedGgml.

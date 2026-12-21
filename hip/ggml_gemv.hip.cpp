@@ -1,6 +1,7 @@
 #include "hip/ggml_gemv.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <mutex>
 #include <stdexcept>
@@ -219,6 +220,7 @@ __device__ __forceinline__ void Decode8Block(const std::uint8_t* b,
 struct GgmlParts {
   struct Part {
     const std::uint8_t* data;
+    const std::uint8_t* meta;
     float* y;
     std::uint32_t rows;
   };
@@ -228,6 +230,7 @@ struct GgmlParts {
 
 struct GgmlGroup {
   const std::uint8_t* base;
+  const std::uint8_t* meta;
   float* y;
   std::uint32_t m;
   std::uint32_t first_row;
@@ -237,7 +240,8 @@ struct GgmlGroup {
 __device__ __forceinline__ GgmlGroup FindGgmlGroup(const GgmlParts& parts,
                                                    std::uint32_t block_m,
                                                    std::uint32_t groups,
-                                                   std::size_t unit_bytes) {
+                                                   std::size_t unit_bytes,
+                                                   std::size_t meta_bytes = 0) {
   for (std::uint32_t p = 0; p < parts.count; ++p) {
     const std::uint32_t blocks = (parts.at[p].rows + kRowGroup - 1) / kRowGroup;
     if (block_m < blocks) {
@@ -245,6 +249,10 @@ __device__ __forceinline__ GgmlGroup FindGgmlGroup(const GgmlParts& parts,
       const std::uint32_t tall = min(kRowGroup, parts.at[p].rows - first);
       return {
           .base = parts.at[p].data + std::size_t{first} * groups * unit_bytes,
+          .meta =
+              parts.at[p].meta != nullptr
+                  ? parts.at[p].meta + std::size_t{first} * groups * meta_bytes
+                  : nullptr,
           .y = parts.at[p].y,
           .m = parts.at[p].rows,
           .first_row = first,
@@ -503,30 +511,36 @@ __global__ void __launch_bounds__(kThreads)
 using v4i = int __attribute__((ext_vector_type(4)));
 using v8i = int __attribute__((ext_vector_type(8)));
 
-/// Per-32-element symmetric INT8 (Q8_1) activation buffers, quantized once per
-/// ProjectGgml call so every M-block reuses the same quantized activations.
-struct Q8Activations {
-  std::uint32_t* codes{nullptr};  ///< [rows][cols / 4] (8 uint32 per 32 elems)
-  float* scales{nullptr};         ///< [rows][cols / 32]
-  float* sums{nullptr};           ///< [rows][cols / 32]
-};
-
 struct Q8Scratch {
   void* ptr{nullptr};
   std::size_t capacity_elems{0};
   Q8Activations view{};
+  hipStream_t aux_stream{nullptr};
+  hipEvent_t ready_event{nullptr};
+  hipEvent_t done_event{nullptr};
 };
 
-Q8Activations PrepareQ8Scratch(hipStream_t stream, std::uint32_t rows,
-                               std::uint32_t cols) {
+Q8Scratch& GetQ8Scratch(hipStream_t stream, std::uint32_t rows,
+                        std::uint32_t cols) {
   static std::mutex mu;
   static std::unordered_map<hipStream_t, Q8Scratch> by_stream;
   const std::size_t needed = std::size_t{rows} * cols;
   std::lock_guard<std::mutex> lock(mu);
   Q8Scratch& s = by_stream[stream];
+  if (s.aux_stream == nullptr) {
+    if (hipStreamCreateWithFlags(&s.aux_stream, hipStreamNonBlocking) !=
+            hipSuccess ||
+        hipEventCreateWithFlags(&s.ready_event, hipEventDisableTiming) !=
+            hipSuccess ||
+        hipEventCreateWithFlags(&s.done_event, hipEventDisableTiming) !=
+            hipSuccess) {
+      throw std::runtime_error("muse_glimmer: no aux stream for Q8_1 scratch");
+    }
+  }
   if (needed > s.capacity_elems) {
     if (s.ptr != nullptr) {
       (void)hipStreamSynchronize(stream);
+      (void)hipStreamSynchronize(s.aux_stream);
       (void)hipFree(s.ptr);
       s.ptr = nullptr;
     }
@@ -543,7 +557,7 @@ Q8Activations PrepareQ8Scratch(hipStream_t stream, std::uint32_t rows,
     s.view.scales = reinterpret_cast<float*>(base + codes_bytes);
     s.view.sums = reinterpret_cast<float*>(base + codes_bytes + meta_bytes);
   }
-  return s.view;
+  return s;
 }
 
 /// One block per (row, 256-col group); 8 waves of 32 lanes each quantize one
@@ -582,24 +596,28 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 /// Fast INT8-WMMA small-batch kernel (1..16 rows) for Q4_K and Q5_K.
-/// Software-pipelines 16-byte-aligned uint4 block loads directly into VGPRs
-/// (no weight LDS staging, matching packed_gemv.hip.cpp) so DRAM latency hides
-/// behind integer matrix-core WMMA.
+/// Reads split 16-byte headers (`meta`, loaded cooperatively by tid < 128) and
+/// 128- or 160-byte payloads (`data`, software-pipelined into VGPRs).
 template<bool kQ5K>
 __global__ void __launch_bounds__(kThreads)
     GemvQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows) {
   constexpr std::uint32_t kTile = 16;
-  constexpr std::size_t kUnit = kQ5K ? 176 : 144;
-  constexpr std::uint32_t kBlockVecs = kUnit / 16;  // 9 (Q4_K) or 11 (Q5_K)
-  __shared__ std::uint32_t s_xq[2][kTile][8][9];
+  constexpr std::size_t kHdr = 16;
+  constexpr std::size_t kPayload = kQ5K ? 160 : 128;
+  constexpr std::uint32_t kBlockVecs = kPayload / 16;  // 8 (Q4_K) or 10 (Q5_K)
+  __shared__ uint4 s_xq[2][kTile][16];
   __shared__ float s_xs[2][kTile][8];
   __shared__ float s_xsum[2][kTile][8];
-  __shared__ float2 s_sm[kWaves][kTile][8];
+  __shared__ float2 s_sm[2][kRowGroup][8];
+  const auto bank = [](std::uint32_t row, std::uint32_t chunk) {
+    return chunk ^ (row & 7U);
+  };
 
   const std::uint32_t groups = cols / kGroup;
   const std::uint32_t sbs_per_row = cols / 32;
-  const GgmlGroup grp = FindGgmlGroup(parts, blockIdx.x, groups, kUnit);
+  const GgmlGroup grp =
+      FindGgmlGroup(parts, blockIdx.x, groups, kPayload, kHdr);
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t wave = tid / kLanes;
   const std::uint32_t lane = tid % kLanes;
@@ -610,19 +628,18 @@ __global__ void __launch_bounds__(kThreads)
   const bool live = w_local < grp.tall;
   const auto* const w_vecs = reinterpret_cast<const uint4*>(grp.base) +
                              std::size_t{live ? w_local : 0} * kBlockVecs;
+  const auto* const meta_vecs = reinterpret_cast<const uint4*>(grp.meta);
 
   // Cooperative Q8_1 load coordinates: 256 threads load 16 rows x 8 sub-blocks
-  // (each thread owns 1 row x 1/2 sub-block = 4 uint32s = 16 bytes).
-  const std::uint32_t x_r = tid / 16;         // 0..15
-  const std::uint32_t x_sb = (tid % 16) / 2;  // 0..7
-  const std::uint32_t x_h = tid & 1U;         // 0 or 1
+  // (each thread owns 1 row x 1/2 sub-block = 1 uint4 = 16 bytes).
+  const std::uint32_t x_r = tid / 16;   // 0..15
+  const std::uint32_t x_c = tid % 16;   // 0..15 (chunk = sb * 2 + h)
+  const std::uint32_t x_sb = x_c >> 1;  // 0..7
+  const std::uint32_t x_h = x_c & 1U;   // 0 or 1
 
   if (x_r >= rows) {
     for (int st = 0; st < 2; ++st) {
-      s_xq[st][x_r][x_sb][x_h * 4 + 0] = 0;
-      s_xq[st][x_r][x_sb][x_h * 4 + 1] = 0;
-      s_xq[st][x_r][x_sb][x_h * 4 + 2] = 0;
-      s_xq[st][x_r][x_sb][x_h * 4 + 3] = 0;
+      s_xq[st][x_r][bank(x_r, x_c)] = make_uint4(0, 0, 0, 0);
       if (x_h == 0) {
         s_xs[st][x_r][x_sb] = 0.0F;
         s_xsum[st][x_r][x_sb] = 0.0F;
@@ -633,7 +650,8 @@ __global__ void __launch_bounds__(kThreads)
   uint4 x_next = make_uint4(0, 0, 0, 0);
   float xs_next = 0.0F;
   float xsum_next = 0.0F;
-  const auto fetch_x = [&](std::uint32_t g) {
+  uint4 hdr_next = make_uint4(0, 0, 0, 0);
+  const auto fetch_stage = [&](std::uint32_t g) {
     if (x_r < rows) {
       const std::size_t sb_idx =
           std::size_t{x_r} * sbs_per_row + std::size_t{g} * 8 + x_sb;
@@ -643,17 +661,34 @@ __global__ void __launch_bounds__(kThreads)
         xsum_next = xq.sums[sb_idx];
       }
     }
+    if (tid < grp.tall)
+      hdr_next = meta_vecs[std::size_t{g} * grp.tall + tid];
   };
-  const auto commit_x = [&](std::uint32_t g) {
+  const auto commit_stage = [&](std::uint32_t g) {
     const std::uint32_t st = g & 1U;
     if (x_r < rows) {
-      s_xq[st][x_r][x_sb][x_h * 4 + 0] = x_next.x;
-      s_xq[st][x_r][x_sb][x_h * 4 + 1] = x_next.y;
-      s_xq[st][x_r][x_sb][x_h * 4 + 2] = x_next.z;
-      s_xq[st][x_r][x_sb][x_h * 4 + 3] = x_next.w;
+      s_xq[st][x_r][bank(x_r, x_c)] = x_next;
       if (x_h == 0) {
         s_xs[st][x_r][x_sb] = xs_next;
         s_xsum[st][x_r][x_sb] = xsum_next;
+      }
+    }
+    if (tid < kRowGroup) {
+      if (tid < grp.tall) {
+        std::uint8_t hdr[16];
+        __builtin_memcpy(hdr, &hdr_next, 16);
+        const float d = Half(Load16(hdr));
+        const float dmin = Half(Load16(hdr + 2));
+#pragma unroll
+        for (std::uint32_t s = 0; s < 8; ++s) {
+          float sc, m;
+          ScaleMin(hdr + 4, s, &sc, &m);
+          s_sm[st][tid][s] = make_float2(d * sc, -dmin * m);
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t s = 0; s < 8; ++s)
+          s_sm[st][tid][s] = make_float2(0.0F, 0.0F);
       }
     }
   };
@@ -667,11 +702,11 @@ __global__ void __launch_bounds__(kThreads)
   };
 
   float total[8] = {};
-  fetch_x(0);
+  fetch_stage(0);
   fetch_blk(0);
-  commit_x(0);
+  commit_stage(0);
   if (groups > 1)
-    fetch_x(1);
+    fetch_stage(1);
 
   for (std::uint32_t g = 0; g < groups; ++g) {
     uint4 now[kBlockVecs];
@@ -682,30 +717,15 @@ __global__ void __launch_bounds__(kThreads)
       fetch_blk(g + 1);
     __syncthreads();
     if (g + 1 < groups)
-      commit_x(g + 1);
+      commit_stage(g + 1);
     if (g + 2 < groups)
-      fetch_x(g + 2);
-
-    // Decode this wave's 16 rows' (d * sc, -dmin * m) into wave-local LDS.
-    if (half == 0) {
-      std::uint8_t hdr[16];
-      __builtin_memcpy(hdr, &now[0], 16);
-      const float d = live ? Half(Load16(hdr)) : 0.0F;
-      const float dmin = live ? Half(Load16(hdr + 2)) : 0.0F;
-#pragma unroll
-      for (std::uint32_t s = 0; s < 8; ++s) {
-        float sc, m;
-        ScaleMin(hdr + 4, s, &sc, &m);
-        s_sm[wave][sub][s] = make_float2(d * sc, -dmin * m);
-      }
-    }
-    __builtin_amdgcn_wave_barrier();
+      fetch_stage(g + 2);
     __builtin_amdgcn_sched_barrier(0);
 
     const std::uint32_t st = g & 1U;
-    constexpr std::uint32_t kQsVec = kQ5K ? 3 : 1;
-    const uint4 qh0 = kQ5K ? now[1] : make_uint4(0, 0, 0, 0);
-    const uint4 qh1 = kQ5K ? now[2] : make_uint4(0, 0, 0, 0);
+    constexpr std::uint32_t kQsVec = kQ5K ? 2 : 0;
+    const uint4 qh0 = kQ5K ? now[0] : make_uint4(0, 0, 0, 0);
+    const uint4 qh1 = kQ5K ? now[1] : make_uint4(0, 0, 0, 0);
 
 #pragma unroll
     for (std::uint32_t grp64 = 0; grp64 < 4; ++grp64) {
@@ -733,9 +753,10 @@ __global__ void __launch_bounds__(kThreads)
           a1z |= ((qh1.z >> sb) & 0x01010101U) << 4U;
           a1w |= ((qh1.w >> sb) & 0x01010101U) << 4U;
         }
-        const std::uint32_t* const xb = s_xq[st][sub][sb];
-        const v4i b0{int(xb[0]), int(xb[1]), int(xb[2]), int(xb[3])};
-        const v4i b1{int(xb[4]), int(xb[5]), int(xb[6]), int(xb[7])};
+        const uint4 xb0 = s_xq[st][sub][bank(sub, sb * 2)];
+        const uint4 xb1 = s_xq[st][sub][bank(sub, sb * 2 + 1)];
+        const v4i b0{int(xb0.x), int(xb0.y), int(xb0.z), int(xb0.w)};
+        const v4i b1{int(xb1.x), int(xb1.y), int(xb1.z), int(xb1.w)};
         v8i sum{0, 0, 0, 0, 0, 0, 0, 0};
         sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
             false, v4i{int(a0x), int(a0y), int(a0z), int(a0w)}, true, b0, sum,
@@ -747,11 +768,12 @@ __global__ void __launch_bounds__(kThreads)
         const float xsum = s_xsum[st][sub][sb];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          const float2 sm = s_sm[wave][2 * i + half][sb];
+          const float2 sm = s_sm[st][w_base + 2 * i + half][sb];
           total[i] = fmaf(static_cast<float>(sum[i]) * xs, sm.x,
                           fmaf(xsum, sm.y, total[i]));
         }
       }
+      __builtin_amdgcn_sched_barrier(0);
     }
   }
 
@@ -766,15 +788,16 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 /// Fast double-buffered INT8-WMMA prefill GEMM (128x128 tiles) for Q4_K / Q5_K.
-/// Overlaps global memory loads of sub-block s + 1 with integer WMMA of
-/// sub-block s (1 __syncthreads() per 32-col sub-block).
+/// Reads split 16-byte headers once per 256-col block (cached in registers
+/// across all 8 sub-blocks) and 128-/160-byte payloads.
 template<bool kQ5K>
 __global__ void __launch_bounds__(kThreads)
     GemmQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows) {
   constexpr std::uint32_t kBm = kRowGroup;  // 128
   constexpr std::uint32_t kBn = 128;
-  constexpr std::size_t kUnit = kQ5K ? 176 : 144;
+  constexpr std::size_t kHdr = 16;
+  constexpr std::size_t kPayload = kQ5K ? 160 : 128;
   __shared__ std::uint32_t s_wq[2][kBm][9];
   __shared__ std::uint32_t s_xq[2][kBn][9];
   __shared__ float2 s_wsm[2][kBm];
@@ -783,7 +806,9 @@ __global__ void __launch_bounds__(kThreads)
 
   const std::uint32_t groups = cols / kGroup;
   const std::uint32_t total_sbs = cols / 32;
-  const GgmlGroup grp = FindGgmlGroup(parts, blockIdx.x, groups, kUnit);
+  const GgmlGroup grp =
+      FindGgmlGroup(parts, blockIdx.x, groups, kPayload, kHdr);
+  const auto* const meta_vecs = reinterpret_cast<const uint4*>(grp.meta);
   const std::uint32_t n0 = blockIdx.y * kBn;
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t wave = tid / kLanes;
@@ -795,7 +820,7 @@ __global__ void __launch_bounds__(kThreads)
 
   const std::uint32_t lr = tid / 2;    // 0..127
   const std::uint32_t h16 = tid & 1U;  // 0 or 1 (16 bytes each)
-  constexpr std::uint32_t kQsOff = kQ5K ? 48 : 16;
+  constexpr std::uint32_t kQsOff = kQ5K ? 32 : 0;
 
   std::uint32_t wa_next[4];
   uint4 xq_next;
@@ -809,19 +834,21 @@ __global__ void __launch_bounds__(kThreads)
     const std::uint32_t grp64 = sb >> 1U;
     const std::uint32_t sh = (sb & 1U) * 4;
     const std::uint8_t* const g_base =
-        grp.base + std::size_t{g} * grp.tall * kUnit;
+        grp.base + std::size_t{g} * grp.tall * kPayload;
     if (tid < grp.tall) {
-      const std::uint8_t* const wb = g_base + std::size_t{tid} * kUnit;
-      const float d = Half(Load16(wb));
-      const float dmin = Half(Load16(wb + 2));
+      const uint4 hdr_v = meta_vecs[std::size_t{g} * grp.tall + tid];
+      std::uint8_t hdr[16];
+      __builtin_memcpy(hdr, &hdr_v, 16);
+      const float d = Half(Load16(hdr));
+      const float dmin = Half(Load16(hdr + 2));
       float sc, m;
-      ScaleMin(wb + 4, sb, &sc, &m);
+      ScaleMin(hdr + 4, sb, &sc, &m);
       wsm_next = make_float2(d * sc, -dmin * m);
     } else if (tid < kBm) {
       wsm_next = make_float2(0.0F, 0.0F);
     }
     if (lr < grp.tall) {
-      const std::uint8_t* const wb = g_base + std::size_t{lr} * kUnit;
+      const std::uint8_t* const wb = g_base + std::size_t{lr} * kPayload;
       uint4 qw;
       __builtin_memcpy(&qw, wb + kQsOff + grp64 * 32 + h16 * 16, 16);
       wa_next[0] = (qw.x >> sh) & 0x0F0F0F0FU;
@@ -830,7 +857,7 @@ __global__ void __launch_bounds__(kThreads)
       wa_next[3] = (qw.w >> sh) & 0x0F0F0F0FU;
       if constexpr (kQ5K) {
         uint4 qh;
-        __builtin_memcpy(&qh, wb + 16 + h16 * 16, 16);
+        __builtin_memcpy(&qh, wb + h16 * 16, 16);
         wa_next[0] |= ((qh.x >> sb) & 0x01010101U) << 4U;
         wa_next[1] |= ((qh.y >> sb) & 0x01010101U) << 4U;
         wa_next[2] |= ((qh.z >> sb) & 0x01010101U) << 4U;
@@ -955,24 +982,26 @@ __device__ __forceinline__ std::uint32_t Q6Signed4(std::uint32_t ql_w,
   return (u & 0x1F1F1F1FU) | (((~u) & 0x20202020U) * 7U);
 }
 
-struct Iq3sRaw {
-  uint4 v[6];
-  uint2 v6;
-  std::uint32_t v7;
-  std::uint16_t v8;
+/// Fast INT8-WMMA small-batch kernel (1..16 rows) for IQ3_S.
+/// Software-pipelines 128-element halves (half the VGPR pressure, zero spill)
+/// and uses signed x signed INT8-WMMA against Q8_1 activations.
+struct Iq3sHalfRaw {
+  uint4 qs[2];       // 32 bytes (4 sub-blocks x 8 bytes)
+  std::uint32_t qh;  // 4 bytes (4 sub-blocks)
+  uint4 signs;       // 16 bytes (4 sub-blocks x 4 bytes)
 };
 
-/// Fast INT8-WMMA small-batch kernel (1..16 rows) for IQ3_S.
-/// Software-pipelines 110-byte blocks directly into VGPRs and uses signed x
-/// signed INT8-WMMA against Q8_1 activations.
 __global__ void __launch_bounds__(kThreads)
     GemvIQ3SInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows) {
   constexpr std::uint32_t kTile = 16;
   constexpr std::size_t kUnit = 110;
-  __shared__ std::uint32_t s_xq[2][kTile][8][9];
+  __shared__ uint4 s_xq[2][kTile][16];
   __shared__ float s_xs[2][kTile][8];
   __shared__ float s_db[kWaves][kTile][8];
+  const auto bank = [](std::uint32_t row, std::uint32_t chunk) {
+    return chunk ^ (row & 7U);
+  };
 
   const std::uint32_t groups = cols / kGroup;
   const std::uint32_t sbs_per_row = cols / 32;
@@ -987,15 +1016,13 @@ __global__ void __launch_bounds__(kThreads)
   const bool live = w_local < grp.tall;
 
   const std::uint32_t x_r = tid / 16;
-  const std::uint32_t x_sb = (tid % 16) / 2;
-  const std::uint32_t x_h = tid & 1U;
+  const std::uint32_t x_c = tid % 16;
+  const std::uint32_t x_sb = x_c >> 1;
+  const std::uint32_t x_h = x_c & 1U;
 
   if (x_r >= rows) {
     for (int st = 0; st < 2; ++st) {
-      s_xq[st][x_r][x_sb][x_h * 4 + 0] = 0;
-      s_xq[st][x_r][x_sb][x_h * 4 + 1] = 0;
-      s_xq[st][x_r][x_sb][x_h * 4 + 2] = 0;
-      s_xq[st][x_r][x_sb][x_h * 4 + 3] = 0;
+      s_xq[st][x_r][bank(x_r, x_c)] = make_uint4(0, 0, 0, 0);
       if (x_h == 0)
         s_xs[st][x_r][x_sb] = 0.0F;
     }
@@ -1015,92 +1042,117 @@ __global__ void __launch_bounds__(kThreads)
   const auto commit_x = [&](std::uint32_t g) {
     const std::uint32_t st = g & 1U;
     if (x_r < rows) {
-      s_xq[st][x_r][x_sb][x_h * 4 + 0] = x_next.x;
-      s_xq[st][x_r][x_sb][x_h * 4 + 1] = x_next.y;
-      s_xq[st][x_r][x_sb][x_h * 4 + 2] = x_next.z;
-      s_xq[st][x_r][x_sb][x_h * 4 + 3] = x_next.w;
+      s_xq[st][x_r][bank(x_r, x_c)] = x_next;
       if (x_h == 0)
         s_xs[st][x_r][x_sb] = xs_next;
     }
   };
 
-  Iq3sRaw blk_next{};
-  const auto fetch_blk = [&](std::uint32_t g) {
+  Iq3sHalfRaw h_next{};
+  std::uint16_t d_next = 0;
+  std::uint32_t sc_next = 0;
+  const auto fetch_half = [&](std::uint32_t g, std::uint32_t n) {
     if (live) {
       const std::uint8_t* const p =
           grp.base + (std::size_t{g} * grp.tall + w_local) * kUnit;
-#pragma unroll
-      for (int i = 0; i < 6; ++i)
-        __builtin_memcpy(&blk_next.v[i], p + i * 16, 16);
-      __builtin_memcpy(&blk_next.v6, p + 96, 8);
-      __builtin_memcpy(&blk_next.v7, p + 104, 4);
-      __builtin_memcpy(&blk_next.v8, p + 108, 2);
+      __builtin_memcpy(&h_next.qs[0], p + 2 + n * 32, 16);
+      __builtin_memcpy(&h_next.qs[1], p + 18 + n * 32, 16);
+      __builtin_memcpy(&h_next.qh, p + 66 + n * 4, 4);
+      __builtin_memcpy(&h_next.signs, p + 74 + n * 16, 16);
+      if (n == 0 && half == 0) {
+        __builtin_memcpy(&d_next, p, 2);
+        __builtin_memcpy(&sc_next, p + 106, 4);
+      }
     }
   };
 
   float total[8] = {};
   fetch_x(0);
-  fetch_blk(0);
+  fetch_half(0, 0);
   commit_x(0);
   if (groups > 1)
     fetch_x(1);
 
   for (std::uint32_t g = 0; g < groups; ++g) {
-    const Iq3sRaw now = blk_next;
-    if (g + 1 < groups)
-      fetch_blk(g + 1);
     __syncthreads();
     if (g + 1 < groups)
       commit_x(g + 1);
     if (g + 2 < groups)
       fetch_x(g + 2);
 
-    std::uint8_t b[112];
-    __builtin_memcpy(b, &now, 110);
     if (half == 0) {
-      const float d = live ? Half(Load16(b)) : 0.0F;
+      const float d = live ? Half(d_next) : 0.0F;
 #pragma unroll
       for (std::uint32_t sb = 0; sb < 8; ++sb) {
-        const std::uint32_t sbyte = b[106 + (sb >> 1U)];
-        const std::uint32_t sn = (sb & 1U) ? (sbyte >> 4U) : (sbyte & 0xFU);
+        const std::uint32_t sn = (sc_next >> (4U * sb)) & 0xFU;
         s_db[wave][sub][sb] = d * static_cast<float>(1 + 2 * sn);
       }
     }
     __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_sched_barrier(0);
 
     const std::uint32_t st = g & 1U;
 #pragma unroll
-    for (std::uint32_t sb = 0; sb < 8; ++sb) {
-      const std::uint32_t qh = b[66 + sb];
-      std::uint32_t aw[8];
+    for (std::uint32_t n = 0; n < 2; ++n) {
+      const Iq3sHalfRaw now = h_next;
+      if (n == 0)
+        fetch_half(g, 1);
+      else if (g + 1 < groups)
+        fetch_half(g + 1, 0);
+      __builtin_amdgcn_sched_barrier(0);
+
+      const std::uint32_t qs_w[8] = {now.qs[0].x, now.qs[0].y, now.qs[0].z,
+                                     now.qs[0].w, now.qs[1].x, now.qs[1].y,
+                                     now.qs[1].z, now.qs[1].w};
+      const std::uint32_t sg_w[4] = {now.signs.x, now.signs.y, now.signs.z,
+                                     now.signs.w};
 #pragma unroll
-      for (std::uint32_t l = 0; l < 4; ++l) {
-        const std::uint32_t qs0 = b[2 + sb * 8 + 2 * l];
-        const std::uint32_t qs1 = b[2 + sb * 8 + 2 * l + 1];
-        const std::uint32_t g0 =
-            kIq3sGridDev[qs0 | ((qh << (8 - 2 * l)) & 256U)];
-        const std::uint32_t g1 =
-            kIq3sGridDev[qs1 | ((qh << (7 - 2 * l)) & 256U)];
-        const std::uint32_t signs = b[74 + sb * 4 + l];
-        aw[2 * l] = ApplySign4(g0, signs & 0xFU);
-        aw[2 * l + 1] = ApplySign4(g1, signs >> 4U);
-      }
-      const std::uint32_t* const xb = s_xq[st][sub][sb];
-      const v4i b0{int(xb[0]), int(xb[1]), int(xb[2]), int(xb[3])};
-      const v4i b1{int(xb[4]), int(xb[5]), int(xb[6]), int(xb[7])};
-      v8i sum{0, 0, 0, 0, 0, 0, 0, 0};
-      sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-          true, v4i{int(aw[0]), int(aw[1]), int(aw[2]), int(aw[3])}, true, b0,
-          sum, false);
-      sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-          true, v4i{int(aw[4]), int(aw[5]), int(aw[6]), int(aw[7])}, true, b1,
-          sum, false);
-      const float xs = s_xs[st][sub][sb];
+      for (std::uint32_t k = 0; k < 4; ++k) {
+        const std::uint32_t sb = n * 4 + k;
+        const std::uint32_t qh = (now.qh >> (8U * k)) & 0xFFU;
+        const std::uint32_t qw0 = qs_w[2 * k];
+        const std::uint32_t qw1 = qs_w[2 * k + 1];
+        const std::uint32_t sg = sg_w[k];
+        const std::uint32_t a0 = ApplySign4(
+            kIq3sGridDev[(qw0 & 0xFFU) | ((qh << 8U) & 256U)], sg & 0xFU);
+        const std::uint32_t a1 = ApplySign4(
+            kIq3sGridDev[((qw0 >> 8U) & 0xFFU) | ((qh << 7U) & 256U)],
+            (sg >> 4U) & 0xFU);
+        const std::uint32_t a2 = ApplySign4(
+            kIq3sGridDev[((qw0 >> 16U) & 0xFFU) | ((qh << 6U) & 256U)],
+            (sg >> 8U) & 0xFU);
+        const std::uint32_t a3 = ApplySign4(
+            kIq3sGridDev[((qw0 >> 24U) & 0xFFU) | ((qh << 5U) & 256U)],
+            (sg >> 12U) & 0xFU);
+        const std::uint32_t a4 =
+            ApplySign4(kIq3sGridDev[(qw1 & 0xFFU) | ((qh << 4U) & 256U)],
+                       (sg >> 16U) & 0xFU);
+        const std::uint32_t a5 = ApplySign4(
+            kIq3sGridDev[((qw1 >> 8U) & 0xFFU) | ((qh << 3U) & 256U)],
+            (sg >> 20U) & 0xFU);
+        const std::uint32_t a6 = ApplySign4(
+            kIq3sGridDev[((qw1 >> 16U) & 0xFFU) | ((qh << 2U) & 256U)],
+            (sg >> 24U) & 0xFU);
+        const std::uint32_t a7 = ApplySign4(
+            kIq3sGridDev[((qw1 >> 24U) & 0xFFU) | ((qh << 1U) & 256U)],
+            (sg >> 28U) & 0xFU);
+        const uint4 xb0 = s_xq[st][sub][bank(sub, sb * 2)];
+        const uint4 xb1 = s_xq[st][sub][bank(sub, sb * 2 + 1)];
+        const v4i b0{int(xb0.x), int(xb0.y), int(xb0.z), int(xb0.w)};
+        const v4i b1{int(xb1.x), int(xb1.y), int(xb1.z), int(xb1.w)};
+        v8i sum{0, 0, 0, 0, 0, 0, 0, 0};
+        sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+            true, v4i{int(a0), int(a1), int(a2), int(a3)}, true, b0, sum,
+            false);
+        sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+            true, v4i{int(a4), int(a5), int(a6), int(a7)}, true, b1, sum,
+            false);
+        const float xs = s_xs[st][sub][sb];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        total[i] = fmaf(static_cast<float>(sum[i]) * xs,
-                        s_db[wave][2 * i + half][sb], total[i]);
+        for (int i = 0; i < 8; ++i) {
+          total[i] = fmaf(static_cast<float>(sum[i]) * xs,
+                          s_db[wave][2 * i + half][sb], total[i]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
       }
     }
   }
@@ -1695,6 +1747,26 @@ void Embed(const DeviceGgml& t, const std::int32_t* tokens, float* x,
 
 }  // namespace
 
+void GroupSplitRows(const std::uint8_t* from, std::uint8_t* to_payload,
+                    std::uint8_t* to_header, std::size_t rows,
+                    std::size_t units, std::size_t unit_bytes,
+                    std::size_t hdr_bytes) {
+  const std::size_t payload_bytes = unit_bytes - hdr_bytes;
+  for (std::size_t first = 0; first < rows; first += kRowGroup) {
+    const std::size_t tall = std::min<std::size_t>(kRowGroup, rows - first);
+    for (std::size_t unit = 0; unit < units; ++unit) {
+      for (std::size_t row = 0; row < tall; ++row) {
+        const std::uint8_t* src =
+            from + ((first + row) * units + unit) * unit_bytes;
+        std::memcpy(to_header, src, hdr_bytes);
+        std::memcpy(to_payload, src + hdr_bytes, payload_bytes);
+        to_header += hdr_bytes;
+        to_payload += payload_bytes;
+      }
+    }
+  }
+}
+
 std::size_t GgmlRowBytes(GgmlKind kind, std::uint32_t cols) {
   switch (kind) {
     case GgmlKind::kF32:
@@ -1767,7 +1839,8 @@ void DispatchParts(GgmlKind RunParts_kind, const GgmlParts& parts,
 }
 
 void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
-                 std::uint32_t rows, hipStream_t stream) {
+                 std::uint32_t rows, hipStream_t stream,
+                 const Q8Activations* prequantized) {
   if (projections.empty() || projections.size() > kMaxProjections || rows == 0)
     throw std::invalid_argument("muse_glimmer: unsupported GGML projection");
   const std::uint32_t cols = projections[0].w.cols;
@@ -1779,13 +1852,30 @@ void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
       throw std::invalid_argument("muse_glimmer: mismatched projection width");
     any_q8 = any_q8 || UsesQ8Int8(p.w.kind);
   }
+  Q8Scratch* scratch = nullptr;
   Q8Activations xq{};
   if (any_q8) {
-    xq = PrepareQ8Scratch(stream, rows, cols);
-    QuantizeQ8_1Kernel<<<rows*(cols / kGroup), kThreads, 0, stream>>>(x, xq,
-                                                                      cols);
-    CheckLaunch("QuantizeQ8_1");
+    if (prequantized != nullptr && prequantized->codes != nullptr) {
+      xq = *prequantized;
+      scratch = &GetQ8Scratch(stream, 1, kGroup);
+    } else {
+      scratch = &GetQ8Scratch(stream, rows, cols);
+      xq = scratch->view;
+      QuantizeQ8_1Kernel<<<rows*(cols / kGroup), kThreads, 0, stream>>>(x, xq,
+                                                                        cols);
+      CheckLaunch("QuantizeQ8_1");
+    }
   }
+  // Collect distinct-kind groups; when there are 2+ groups (e.g. UD-IQ4_XS
+  // q/k/v + attn_gate) during small-batch decode, run the second group
+  // concurrently on aux_stream to avoid 40-CU wave-tail bubbles.
+  struct GroupLaunch {
+    GgmlKind kind;
+    GgmlParts parts;
+    std::uint32_t total_blocks;
+  };
+  GroupLaunch launches[kMaxProjections];
+  std::uint32_t launch_count = 0;
   bool done[kMaxProjections] = {};
   for (std::size_t i = 0; i < projections.size(); ++i) {
     if (done[i])
@@ -1798,11 +1888,28 @@ void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
         continue;
       done[j] = true;
       parts.at[parts.count++] = {.data = projections[j].w.data,
+                                 .meta = projections[j].w.meta,
                                  .y = projections[j].y,
                                  .rows = projections[j].w.rows};
       total_blocks += (projections[j].w.rows + kRowGroup - 1) / kRowGroup;
     }
-    DispatchParts(kind, parts, total_blocks, x, xq, cols, rows, stream);
+    launches[launch_count++] = {kind, parts, total_blocks};
+  }
+  const bool overlap =
+      launch_count > 1 && rows <= kMaxGemvRows && scratch != nullptr;
+  if (overlap) {
+    (void)hipEventRecord(scratch->ready_event, stream);
+    (void)hipStreamWaitEvent(scratch->aux_stream, scratch->ready_event, 0);
+  }
+  for (std::uint32_t l = 0; l < launch_count; ++l) {
+    hipStream_t target =
+        (overlap && (l & 1U) == 1U) ? scratch->aux_stream : stream;
+    DispatchParts(launches[l].kind, launches[l].parts, launches[l].total_blocks,
+                  x, xq, cols, rows, target);
+  }
+  if (overlap) {
+    (void)hipEventRecord(scratch->done_event, scratch->aux_stream);
+    (void)hipStreamWaitEvent(stream, scratch->done_event, 0);
   }
 }
 
