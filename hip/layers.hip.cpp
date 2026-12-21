@@ -118,6 +118,55 @@ __global__ void __launch_bounds__(kThreads) AddNormKernel(AddNormArgs a) {
       top = fmaxf(top, fabsf(value[n][i]));
     }
   }
+  if (a.out_float != nullptr) {
+    float* out = a.out_float + std::size_t{row} * a.cols;
+    const bool write_q8 = a.out_q8.codes != nullptr;
+    const std::uint32_t sbs_per_row = a.cols / 32;
+#pragma unroll
+    for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+      const std::uint32_t g = wave + n * kWaves;
+      if (g < groups) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i)
+          out[column(g, i)] = value[n][i];
+        if (write_q8) {
+          float sb_top = 0.0F;
+#pragma unroll
+          for (std::uint32_t i = 0; i < 8; ++i)
+            sb_top = fmaxf(sb_top, fabsf(value[n][i]));
+          sb_top = fmaxf(sb_top, __shfl_xor(sb_top, 1, 32));
+          sb_top = fmaxf(sb_top, __shfl_xor(sb_top, 2, 32));
+          const float sb_scale = sb_top * (1.0F / 127.0F);
+          const float sb_inv = sb_top > 0.0F ? (127.0F / sb_top) : 0.0F;
+          std::uint32_t w0 = 0;
+          std::uint32_t w1 = 0;
+          int qsum = 0;
+#pragma unroll
+          for (std::uint32_t i = 0; i < 4; ++i) {
+            const int q0 = static_cast<int>(
+                fminf(fmaxf(rintf(value[n][i] * sb_inv), -127.0F), 127.0F));
+            const int q1 = static_cast<int>(
+                fminf(fmaxf(rintf(value[n][4 + i] * sb_inv), -127.0F), 127.0F));
+            w0 |= (static_cast<std::uint32_t>(q0) & 0xFFU) << (8U * i);
+            w1 |= (static_cast<std::uint32_t>(q1) & 0xFFU) << (8U * i);
+            qsum += q0 + q1;
+          }
+          const std::size_t sb_idx =
+              std::size_t{row} * sbs_per_row + std::size_t{g} * 8 + (lane >> 2);
+          const std::uint32_t sub_lane = lane & 3U;
+          a.out_q8.codes[sb_idx * 8 + sub_lane * 2] = w0;
+          a.out_q8.codes[sb_idx * 8 + sub_lane * 2 + 1] = w1;
+          qsum += __shfl_xor(qsum, 1, 32);
+          qsum += __shfl_xor(qsum, 2, 32);
+          if (sub_lane == 0U) {
+            a.out_q8.scales[sb_idx] = sb_scale;
+            a.out_q8.sums[sb_idx] = sb_scale * static_cast<float>(qsum);
+          }
+        }
+      }
+    }
+    return;
+  }
   const float step = ActivationScale(BlockMax(top, scratch));
   if (threadIdx.x == 0)
     a.out.scale[row] = step;
@@ -165,6 +214,49 @@ __global__ void __launch_bounds__(kThreads)
     StoreActivationGroup(value, step, g,
                          out.codes + std::size_t{row} * (cols / 4),
                          out.sums + std::size_t{row} * groups);
+  }
+}
+
+__global__ void SwiGluFloatKernel(const float* gate, const float* up,
+                                  float* out, std::size_t count) {
+  for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+       i < count; i += std::size_t{gridDim.x} * blockDim.x)
+    out[i] = SwiGlu(gate[i], up[i]);
+}
+
+__global__ void __launch_bounds__(kThreads)
+    SwiGluQ8Kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                   float* out_float, Q8Activations out_q8, std::uint32_t cols) {
+  const std::uint32_t groups = cols / kGroup;
+  const std::uint32_t row = blockIdx.x / groups;
+  const std::uint32_t g = blockIdx.x % groups;
+  const std::uint32_t wave = threadIdx.x / kLanes;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::size_t sb_idx =
+      std::size_t{row} * (cols / 32) + std::size_t{g} * 8 + wave;
+  const std::size_t idx = sb_idx * 32 + lane;
+  const float v = SwiGlu(gate[idx], up[idx]);
+  if (out_float != nullptr)
+    out_float[idx] = v;
+  const float top = WaveMax(fabsf(v));
+  const float scale = top * (1.0F / 127.0F);
+  const float inv = top > 0.0F ? (127.0F / top) : 0.0F;
+  const int q = static_cast<int>(fminf(fmaxf(rintf(v * inv), -127.0F), 127.0F));
+  const std::uint32_t b0 = static_cast<std::uint32_t>(q) & 0xFFU;
+  const std::uint32_t b1 = __shfl_xor(b0, 1, 32);
+  const std::uint32_t b2 = __shfl_xor(b0, 2, 32);
+  const std::uint32_t b3 = __shfl_xor(b1, 2, 32);
+  if ((lane & 3U) == 0U) {
+    out_q8.codes[sb_idx * 8 + (lane >> 2U)] =
+        b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+  }
+  int qsum = q;
+#pragma unroll
+  for (int step = 16; step > 0; step >>= 1)
+    qsum += __shfl_xor(qsum, step, 32);
+  if (lane == 0) {
+    out_q8.scales[sb_idx] = scale;
+    out_q8.sums[sb_idx] = scale * static_cast<float>(qsum);
   }
 }
 
@@ -217,15 +309,22 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
   const std::uint32_t position = a.first_position + row;
   const std::size_t tile = position / kKeyTile % a.cache.ring_tiles;
   const std::uint32_t slot = position % kKeyTile;
-  // Rotary pairs (l, l + 64) and (l + 32, l + 96).
-  float sine[2] = {0.0F, 0.0F};
-  float cosine[2] = {1.0F, 1.0F};
+  // Rotary pairs (l, l + 64) and (l + 32, l + 96), or with interleaved_rope
+  // components (2p, 2p + 1): lane l holds component l + 32 e, whose pair is p =
+  // (l + 32 e) / 2 and whose partner is on the neighboring lane.
+  float sine[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  float cosine[4] = {1.0F, 1.0F, 1.0F, 1.0F};
   if (a.turns != nullptr) {
+    const std::uint32_t angles = a.interleaved_rope ? 4 : 2;
 #pragma unroll
-    for (std::uint32_t e = 0; e < 2; ++e) {
-      const double turns = position * a.turns[lane + 32 * e];
-      sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
-                &cosine[e]);
+    for (std::uint32_t e = 0; e < 4; ++e) {
+      if (e < angles) {
+        const std::uint32_t pair =
+            a.interleaved_rope ? (lane + 32 * e) / 2 : lane + 32 * e;
+        const double turns = position * a.turns[pair];
+        sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
+                  &cosine[e]);
+      }
     }
   }
   for (std::uint32_t job = threadIdx.x / kLanes; job < heads + 2 * a.kv_heads;
@@ -258,12 +357,23 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
 #pragma unroll
       for (std::uint32_t e = 0; e < kQuarters; ++e)
         c[e] *= gain != nullptr ? scale * gain[lane + 32 * e] : scale;
+      if (a.interleaved_rope) {
+        if (a.turns != nullptr) {
 #pragma unroll
-      for (std::uint32_t e = 0; e < 2; ++e) {
-        const float low = c[e];
-        const float high = c[e + 2];
-        c[e] = low * cosine[e] - high * sine[e];
-        c[e + 2] = high * cosine[e] + low * sine[e];
+          for (std::uint32_t e = 0; e < kQuarters; ++e) {
+            const float other = __shfl_xor(c[e], 1, 32);
+            c[e] = (lane & 1U) == 0U ? c[e] * cosine[e] - other * sine[e]
+                                     : c[e] * cosine[e] + other * sine[e];
+          }
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t e = 0; e < 2; ++e) {
+          const float low = c[e];
+          const float high = c[e + 2];
+          c[e] = low * cosine[e] - high * sine[e];
+          c[e + 2] = high * cosine[e] + low * sine[e];
+        }
       }
     }
     if (query) {
@@ -352,6 +462,22 @@ void SwiGluQuantize(const float* gate, const float* up,
                     std::uint32_t cols, hipStream_t stream) {
   SwiGluKernel<<<rows, kThreads, 0, stream>>>(gate, up, out, cols);
   CheckLaunch("SwiGluQuantize");
+}
+
+void SwiGluFloat(const float* gate, const float* up, float* out,
+                 std::size_t count, hipStream_t stream) {
+  const std::size_t blocks = (count + kThreads - 1) / kThreads;
+  SwiGluFloatKernel<<<static_cast<std::uint32_t>(blocks < 4096 ? blocks : 4096),
+                      kThreads, 0, stream>>>(gate, up, out, count);
+  CheckLaunch("SwiGluFloat");
+}
+
+void SwiGluQ8(const float* gate, const float* up, float* out_float,
+              Q8Activations out_q8, std::uint32_t rows, std::uint32_t cols,
+              hipStream_t stream) {
+  SwiGluQ8Kernel<<<rows*(cols / kGroup), kThreads, 0, stream>>>(
+      gate, up, out_float, out_q8, cols);
+  CheckLaunch("SwiGluQ8");
 }
 
 void CapLogits(float* logits, std::size_t count, float multiplier, float cap,

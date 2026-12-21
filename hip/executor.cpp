@@ -63,6 +63,12 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
     place(act_.codes, rows * widest / 4);
     place(act_.sums, rows * widest / kGroupSize);
     place(act_.scale, rows);
+    if (!c.qat_rounding) {
+      place(xn_, rows * c.hidden_size);
+      place(q8_act_.codes, rows * widest / 4);
+      place(q8_act_.scales, rows * widest / 32);
+      place(q8_act_.sums, rows * widest / 32);
+    }
     place(logits_, std::size_t{max_logit_rows_} * c.vocab_size);
     place(partials_,
           std::max(AttentionPartialFloats(c.num_kv_heads, max_context_,
@@ -126,8 +132,12 @@ std::size_t Executor::CacheBytes(std::uint32_t max_context) const {
       std::size_t{2} * c.num_kv_heads * (kHeadDim / 2 + kKvGroups * 4);
   const std::size_t half_row =
       std::size_t{2} * c.KvDim() * sizeof(std::uint16_t);
-  for (std::uint32_t i = 0; i < c.num_layers; ++i)
-    bytes += c.IsSliding(i) ? ring * half_row : all * packed_row;
+  for (std::uint32_t i = 0; i < c.num_layers; ++i) {
+    if (c.IsSliding(i))
+      bytes += ring * half_row;
+    else
+      bytes += all * (c.qat_rounding ? packed_row : half_row);
+  }
   if (draft_ != nullptr)
     bytes += ring * 2 * draft_->config.KvDim() * draft_->layers.size() *
              sizeof(std::uint16_t);
@@ -161,11 +171,14 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   Check(hipMemset(cache->allocation, 0, cache->bytes), "clearing a cache");
   auto* at = static_cast<std::uint8_t*>(cache->allocation);
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
-    if (c.IsSliding(i)) {
-      const std::size_t half = half_tile * ring;
+    // Without the trained rounding a global layer keeps binary16 keys and
+    // values of every position, like a sliding one a ring.
+    if (c.IsSliding(i) || !c.qat_rounding) {
+      const std::uint32_t tiles = c.IsSliding(i) ? ring : all;
+      const std::size_t half = half_tile * tiles;
       cache->layers.push_back({.k = reinterpret_cast<std::uint16_t*>(at),
                                .v = reinterpret_cast<std::uint16_t*>(at + half),
-                               .ring_tiles = ring,
+                               .ring_tiles = tiles,
                                .k_meta = nullptr,
                                .v_meta = nullptr,
                                .packed = false});
@@ -194,9 +207,78 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   return cache;
 }
 
+void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
+                         std::uint32_t rows) {
+  const Config& c = model_.config;
+  const DeviceLayer& w = model_.layers[index];
+  const bool sliding = c.IsSliding(index);
+  // xn_ and q8_act_ hold the normalized attention input.
+  ProjectGgml({{w.gq, q_}, {w.gk, k_}, {w.gv, v_}, {w.gattn_gate, attn_gate_}},
+              xn_, rows, stream_, &q8_act_);
+  std::size_t row = 0;
+  for (const Run& run : runs) {
+    const KvView& view = run.cache->layers[index];
+    std::uint16_t* const q = q_half_ + row * c.QDim();
+    PrepareAttention({.q = q_ + row * c.QDim(),
+                      .k = k_ + row * c.KvDim(),
+                      .v = v_ + row * c.KvDim(),
+                      .q_out = q,
+                      .cache = view,
+                      .rows = run.rows,
+                      .heads = c.num_heads,
+                      .kv_heads = c.num_kv_heads,
+                      .first_position = run.first_position,
+                      .eps = c.rms_eps,
+                      .qk_scale = c.qk_scale,
+                      .q_gain = w.q_norm,
+                      .k_gain = w.k_norm,
+                      .turns = w.turns,
+                      .int4_kv = false,
+                      .interleaved_rope = c.interleaved_rope},
+                     stream_);
+    Attention({.q = q,
+               .gate = attn_gate_ + row * c.QDim(),
+               .cache = view,
+               .out = attn_ + row * c.QDim(),
+               .partials = partials_,
+               .rows = run.rows,
+               .kv_heads = c.num_kv_heads,
+               .first_position = run.first_position,
+               .window = sliding ? c.sliding_window : 0,
+               .segments = sliding ? kSlidingSegments : kGlobalSegments},
+              stream_);
+    row += run.rows;
+  }
+  ProjectGgml(w.go, attn_, hidden_, rows, stream_);
+  AddNormArgs norm{.x = x_,
+                   .add = hidden_,
+                   .add_gain = w.post_attn_norm,
+                   .add_eps = c.post_norm_eps,
+                   .gain = w.ffn_norm,
+                   .eps = c.rms_eps,
+                   .out = {},
+                   .rows = rows,
+                   .cols = c.hidden_size,
+                   .out_float = xn_,
+                   .out_q8 = q8_act_};
+  AddNormQuantize(norm, stream_);
+  ProjectGgml({{w.gffn_gate, gate_}, {w.gffn_up, up_}}, xn_, rows, stream_,
+              &q8_act_);
+  SwiGluQ8(gate_, up_, gate_, q8_act_, rows, c.ffn_size, stream_);
+  ProjectGgml(w.gffn_down, gate_, hidden_, rows, stream_, &q8_act_);
+  norm.add_gain = w.post_ffn_norm;
+  norm.gain = index + 1 < c.num_layers ? model_.layers[index + 1].attn_norm
+                                       : model_.output_norm;
+  AddNormQuantize(norm, stream_);
+}
+
 void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
                      std::uint32_t rows) {
   const Config& c = model_.config;
+  if (!c.qat_rounding) {
+    LayerGguf(runs, index, rows);
+    return;
+  }
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
   // act_ holds the normalized attention input.
@@ -276,9 +358,14 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
   if (tap == c.target_layers.end())
     return;
   const auto part = static_cast<std::size_t>(tap - c.target_layers.begin());
-  QuantizeActivationRows(x_, draft_act_, rows, c.hidden_size, stream_);
-  Project({{draft_->fuse[part], part == 0 ? fused_ : fused_part_}}, draft_act_,
-          rows, stream_);
+  if (c.is_gguf) {
+    ProjectGgml({{draft_->gfuse[part], part == 0 ? fused_ : fused_part_}}, x_,
+                rows, stream_);
+  } else {
+    QuantizeActivationRows(x_, draft_act_, rows, c.hidden_size, stream_);
+    Project({{draft_->fuse[part], part == 0 ? fused_ : fused_part_}},
+            draft_act_, rows, stream_);
+  }
   if (part != 0)
     AddRows(fused_, fused_part_, std::size_t{rows} * c.hidden_size, stream_);
   if (part + 1 != c.target_layers.size())
@@ -291,7 +378,8 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                    .eps = c.rms_eps,
                    .out = draft_act_,
                    .rows = rows,
-                   .cols = c.hidden_size},
+                   .cols = c.hidden_size,
+                   .out_float = c.is_gguf ? hidden_ : nullptr},
                   stream_);
   const std::size_t kv_dim = c.KvDim();
   const std::size_t buf_width = std::max<std::size_t>(c.hidden_size, kv_dim);
@@ -314,7 +402,8 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                         .q_gain = nullptr,
                         .k_gain = w.k_norm,
                         .turns = draft_->turns,
-                        .int4_kv = false},
+                        .int4_kv = false,
+                        .interleaved_rope = c.interleaved_rope},
                        stream_);
       row += run.rows;
     }
@@ -328,14 +417,24 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
       float* const v0 = fused_ + std::size_t{rows} * kv_dim;
       float* const k1 = fused_part_;
       float* const v1 = fused_part_ + std::size_t{rows} * kv_dim;
-      Project({{w0.k, k0}, {w0.v, v0}, {w1.k, k1}, {w1.v, v1}}, draft_act_,
-              rows, stream_);
+      if (c.is_gguf) {
+        ProjectGgml({{w0.gk, k0}, {w0.gv, v0}, {w1.gk, k1}, {w1.gv, v1}},
+                    hidden_, rows, stream_);
+      } else {
+        Project({{w0.k, k0}, {w0.v, v0}, {w1.k, k1}, {w1.v, v1}}, draft_act_,
+                rows, stream_);
+      }
       prepare_draft(i, k0, v0);
       prepare_draft(i + 1, k1, v1);
       i += 2;
     } else {
       const DraftLayer& w = draft_->layers[i];
-      Project({{w.k, fused_}, {w.v, fused_part_}}, draft_act_, rows, stream_);
+      if (c.is_gguf) {
+        ProjectGgml({{w.gk, fused_}, {w.gv, fused_part_}}, hidden_, rows,
+                    stream_);
+      } else {
+        Project({{w.k, fused_}, {w.v, fused_part_}}, draft_act_, rows, stream_);
+      }
       prepare_draft(i, fused_, fused_part_);
       ++i;
     }
@@ -378,7 +477,10 @@ bool Executor::Forward(std::span<const Run> runs,
   // The previous forward may still be reading the token buffer.
   Check(hipStreamSynchronize(stream_), "forward");
   std::ranges::copy(tokens, tokens_);
-  EmbedTokens(model_.embedding, tokens_, x_, rows, c.rms_eps, stream_);
+  if (c.qat_rounding)
+    EmbedTokens(model_.embedding, tokens_, x_, rows, c.rms_eps, stream_);
+  else
+    EmbedGgml(model_.gembedding, tokens_, x_, rows, c.rms_eps, stream_);
   std::size_t first = 0;
   for (const Run& run : runs) {
     for (const InputRows& input : run.inputs) {
@@ -398,7 +500,9 @@ bool Executor::Forward(std::span<const Run> runs,
                    .eps = c.rms_eps,
                    .out = act_,
                    .rows = rows,
-                   .cols = c.hidden_size},
+                   .cols = c.hidden_size,
+                   .out_float = c.qat_rounding ? nullptr : xn_,
+                   .out_q8 = c.qat_rounding ? Q8Activations{} : q8_act_},
                   stream_);
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     Layer(runs, i, rows);
@@ -428,6 +532,18 @@ void Executor::Logits(std::uint32_t first_row, std::uint32_t rows) {
   if (rows == 0)
     return;
   const std::size_t skip = first_row;
+  if (!c.qat_rounding) {
+    // xn_ and q8_act_ hold the normalized output rows.
+    const Q8Activations q8_slice{
+        .codes = q8_act_.codes + skip * (c.hidden_size / 4),
+        .scales = q8_act_.scales + skip * (c.hidden_size / 32),
+        .sums = q8_act_.sums + skip * (c.hidden_size / 32)};
+    ProjectGgml(model_.glm_head, xn_ + skip * c.hidden_size, logits_, rows,
+                stream_, &q8_slice);
+    CapLogits(logits_, std::size_t{rows} * c.vocab_size, c.output_multiplier,
+              c.final_logit_softcap, stream_);
+    return;
+  }
   // act_ holds the normalized output rows.
   Project({{model_.lm_head, logits_}},
           {.codes = act_.codes + skip * (c.hidden_size / 4),

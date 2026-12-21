@@ -23,6 +23,8 @@ struct ReferenceOptions {
 
 /// Decodes row `row` of `matrix` to FP32.
 void DecodeRow(const PackedMatrix& matrix, std::uint32_t row, float* out);
+/// Decodes row `row` of a GGUF `matrix` to FP32.
+void DecodeRow(const GgmlMatrix& matrix, std::uint32_t row, float* out);
 /// Rounds one token's activations to symmetric INT8 with an fp16 scale.
 void QuantizeActivations(std::span<float> row);
 /// Rounds groups of 32 values to asymmetric INT4.
@@ -31,7 +33,8 @@ void QuantizeKv(std::span<float> row);
 /// Evaluates `tokens` from position zero in FP32 on the CPU, with no cache,
 /// and returns every row's logits, [tokens][vocab]. Both options set follow
 /// qat_quantization_spec.json; neither set is plain float arithmetic over
-/// the quantized weights.
+/// the quantized weights. A GGUF model's weights were not trained with the
+/// rounding, so it ignores both.
 [[nodiscard]] std::vector<float> ReferenceLogits(
     const ModelWeights& model, std::span<const std::int32_t> tokens,
     const ReferenceOptions& options);

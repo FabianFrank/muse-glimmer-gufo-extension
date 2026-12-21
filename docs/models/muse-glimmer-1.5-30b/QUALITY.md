@@ -102,6 +102,39 @@ belongs to ([output](artifacts/2026-12-20-segments/long.txt)):
 | *War and Peace*, 126,882 tokens | Now | 11/11 | 11/11 | Right | Right |
 | The same, 247,443 tokens | Now | 11/11 | 11/11 | Right | Right |
 
+## GGUF models (UD-IQ4_XS and UD-Q4_K_XL)
+
+Evaluated on December 21, 2026 across 12,285 scored tokens (three 4,096-token
+sequences crossing the 2,048-token sliding window: WikiText-2 test split,
+[EXPERIMENTS.md](EXPERIMENTS.md), and `hip/executor.cpp` + `hip/layers.hip.cpp`)
+using exact decode logits from `muse_glimmer_gpu_probe ... logits`. Lower PPL
+and negative `dNLL` (95% interval over 64-token blocks) are better.
+
+| Dataset (4,096 tok) | `meta-int4` PPL | `UD-Q4_K_XL` PPL | `UD-IQ4_XS` PPL | `UD-IQ4_XS` dNLL vs `meta-int4` |
+| --- | ---: | ---: | ---: | ---: |
+| WikiText-2 (prose) | 6.3897 | 6.2762 | **6.1191** | -0.0433 ± 0.0138 |
+| Technical docs | 7.1032 | 7.0098 | **6.8284** | -0.0394 ± 0.0130 |
+| C++/HIP code | 1.8631 | 1.8642 | **1.8267** | -0.0197 ± 0.0105 |
+| **Overall (12,285 tok)** | **4.3892** | **4.3448** | **4.2419** | **-0.0341 ± 0.0072** |
+
+Pairwise divergence against `meta-int4` across all 12,285 tokens:
+
+- `UD-IQ4_XS`: `dNLL -0.0341 ± 0.0072`, mean KL `0.0548` (median `0.0165`),
+  top-1 agreement `92.3%`.
+- `UD-Q4_K_XL`: `dNLL -0.0102 ± 0.0042`, mean KL `0.0191` (median `0.0057`),
+  top-1 agreement `95.2%`.
+
+Additional GGUF correctness checks on `UD-IQ4_XS`:
+
+- `muse_glimmer_gpu_probe ... check` vs float CPU oracle (24 tokens): 24/24
+  top-1, mean KL `3.70e-04` (max `1.41e-03`).
+- `muse_glimmer_draft_probe ... exact` with `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`:
+  0 of 320 positions differ across widths 1, 2, 5, 13 and 16 (plain and
+  drafting, logits and per-layer residuals).
+- `muse_glimmer.gguf` and `muse_glimmer.gguf_gpu`: CPU/GPU parity across all 11
+  GGML tensor formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `IQ4_NL`, `IQ3_S`,
+  `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`) and bit-identical 1..16 batch invariance.
+
 ## Serving
 
 `tools/check_serving.py` on the released weights:

@@ -17,6 +17,7 @@ void muse_glimmer_provider_register(gufo::ext::Registry& registry) {
   registry.AddTextProvider({
       .id = "muse-glimmer",
       .probe = &gufo::models::muse_glimmer::ProbeMuseGlimmer,
+      .probe_gguf = &gufo::models::muse_glimmer::ProbeMuseGlimmerGguf,
 #if defined(MUSE_GLIMMER_HIP)
       .create = &gufo::models::muse_glimmer::CreateMuseGlimmerRunner,
 #endif

@@ -114,15 +114,23 @@ void Drafter::Draft(std::span<const Request> requests) {
   }
   const std::uint32_t projected = 2 * kConvTaps * c.ConvGroups();
   const std::uint32_t hidden = c.hidden_size;
-  EmbedTokens(target_.embedding, tokens_, x_, rows, 0.0F, stream_, false);
+  if (target_.config.qat_rounding)
+    EmbedTokens(target_.embedding, tokens_, x_, rows, 0.0F, stream_, false);
+  else
+    EmbedGgml(target_.gembedding, tokens_, x_, rows, 0.0F, stream_, false);
   ResidualNorm(x_, nullptr, draft_.layers[0].attn_norm, c.rms_eps, h_, rows,
                hidden, stream_);
   for (std::size_t i = 0; i < draft_.layers.size(); ++i) {
     const DraftLayer& w = draft_.layers[i];
     MultiplyBrain(w.attn_conv.projection, projected, h_, dynamic_, rows, hidden,
                   stream_);
-    ConvolveQuantize(w.attn_conv, dynamic_, h_, act_, rows, hidden, stream_);
-    ProjectBlocks({{w.q, q_}, {w.k, k_}, {w.v, v_}}, rows);
+    if (c.is_gguf) {
+      Convolve(w.attn_conv, 0, dynamic_, h_, y_, rows, hidden, stream_);
+      ProjectGgml({{w.gq, q_}, {w.gk, k_}, {w.gv, v_}}, y_, rows, stream_);
+    } else {
+      ConvolveQuantize(w.attn_conv, dynamic_, h_, act_, rows, hidden, stream_);
+      ProjectBlocks({{w.q, q_}, {w.k, k_}, {w.v, v_}}, rows);
+    }
     for (std::uint32_t b = 0; b < blocks; ++b) {
       const std::size_t row = std::size_t{b} * kDraftBlock;
       const KvView& view = requests[b].cache->draft[i];
@@ -141,7 +149,8 @@ void Drafter::Draft(std::span<const Request> requests) {
                         .q_gain = w.q_norm,
                         .k_gain = w.k_norm,
                         .turns = draft_.turns,
-                        .int4_kv = false},
+                        .int4_kv = false,
+                        .interleaved_rope = c.interleaved_rope},
                        stream_);
       BlockAttention({.q = q,
                       .cache = view,
@@ -151,16 +160,27 @@ void Drafter::Draft(std::span<const Request> requests) {
                       .window = c.sliding_window},
                      stream_);
     }
-    QuantizeActivationRows(q_, act_, rows, c.QDim(), stream_);
-    ProjectBlocks({{w.o, y_}}, rows);
+    if (c.is_gguf) {
+      ProjectGgml({{w.go, y_}}, q_, rows, stream_);
+    } else {
+      QuantizeActivationRows(q_, act_, rows, c.QDim(), stream_);
+      ProjectBlocks({{w.o, y_}}, rows);
+    }
     ConvolveResidualNorm(w.attn_conv, dynamic_, y_, x_, w.ffn_norm, c.rms_eps,
                          h_, rows, hidden, stream_);
     MultiplyBrain(w.ffn_conv.projection, projected, h_, dynamic_, rows, hidden,
                   stream_);
-    ConvolveQuantize(w.ffn_conv, dynamic_, h_, act_, rows, hidden, stream_);
-    ProjectBlocks({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, rows);
-    SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
-    ProjectBlocks({{w.ffn_down, y_}}, rows);
+    if (c.is_gguf) {
+      Convolve(w.ffn_conv, 0, dynamic_, h_, y_, rows, hidden, stream_);
+      ProjectGgml({{w.gffn_gate, gate_}, {w.gffn_up, up_}}, y_, rows, stream_);
+      SwiGluFloat(gate_, up_, gate_, std::size_t{rows} * c.ffn_size, stream_);
+      ProjectGgml({{w.gffn_down, y_}}, gate_, rows, stream_);
+    } else {
+      ConvolveQuantize(w.ffn_conv, dynamic_, h_, act_, rows, hidden, stream_);
+      ProjectBlocks({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, rows);
+      SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
+      ProjectBlocks({{w.ffn_down, y_}}, rows);
+    }
     const float* next_norm = i + 1 < draft_.layers.size()
                                  ? draft_.layers[i + 1].attn_norm
                                  : draft_.output_norm;
@@ -168,17 +188,23 @@ void Drafter::Draft(std::span<const Request> requests) {
                          rows, hidden, stream_);
   }
   // The anchors' rows propose nothing.
-  QuantizeActivationRows(h_, act_, rows, hidden, stream_);
+  if (target_.config.qat_rounding)
+    QuantizeActivationRows(h_, act_, rows, hidden, stream_);
   for (std::uint32_t b = 0; b < blocks; ++b) {
     const std::size_t row = std::size_t{b} * kDraftBlock + 1;
     const std::size_t out = std::size_t{b} * kDrafts;
     MultiplyBrain(draft_.selector, c.rank, h_ + row * hidden,
                   condition_ + out * c.rank, kDrafts, hidden, stream_);
-    Project({{target_.lm_head, logits_ + out * c.vocab_size}},
-            {.codes = act_.codes + row * (hidden / 4),
-             .sums = act_.sums + row * (hidden / kGroupSize),
-             .scale = act_.scale + row},
-            kDrafts, stream_);
+    if (target_.config.qat_rounding) {
+      Project({{target_.lm_head, logits_ + out * c.vocab_size}},
+              {.codes = act_.codes + row * (hidden / 4),
+               .sums = act_.sums + row * (hidden / kGroupSize),
+               .scale = act_.scale + row},
+              kDrafts, stream_);
+    } else {
+      ProjectGgml({{target_.glm_head, logits_ + out * c.vocab_size}},
+                  h_ + row * hidden, kDrafts, stream_);
+    }
   }
   TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_,
                 gate_);

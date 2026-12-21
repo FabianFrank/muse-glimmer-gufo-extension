@@ -142,12 +142,13 @@ public:
   /// `vision` is null for a model without an image encoder.
   Runner(std::shared_ptr<Engine> engine, std::unique_ptr<Tokenizer> tokenizer,
          std::unique_ptr<vision::Encoder> vision, cache::Identity identity,
-         bool durable)
+         bool durable, std::string model_id)
       : engine_(std::move(engine)),
         vision_(std::move(vision)),
         tokenizer_(std::move(tokenizer)),
         identity_(std::move(identity)),
         durable_(durable),
+        model_id_(std::move(model_id)),
         start_(Special("<|start|>")),
         message_(Special("<|message|>")),
         eom_(Special("<|eom|>")),
@@ -164,7 +165,7 @@ public:
 
   [[nodiscard]] ext::TextRunnerDescriptor Descriptor() const override {
     ext::TextRunnerDescriptor out;
-    out.model_id = "Muse-Glimmer-1.5-30B-INT4";
+    out.model_id = model_id_;
     out.state_abi = kStateAbi;
     out.max_context = engine_->options().max_context;
     out.capabilities.incremental_prefill = true;
@@ -935,6 +936,7 @@ private:
   std::unique_ptr<Tokenizer> tokenizer_;
   cache::Identity identity_;
   bool durable_;
+  std::string model_id_;
   TokenId start_, message_, eom_, eot_, end_of_text_;
   std::vector<TokenId> close_thought_, close_into_answer_;
   vision::ImageTokens image_tokens_;
@@ -980,6 +982,14 @@ std::string Fingerprint(const std::filesystem::path& directory) {
       {reinterpret_cast<const std::uint8_t*>(list.data()), list.size()});
 }
 
+/// Hash of a single GGUF file.
+std::string FingerprintFile(const std::filesystem::path& file) {
+  const std::string line =
+      file.filename().string() + "=" + crypto::Sha256FileHex(file) + "\n";
+  return crypto::Sha256Hex(
+      {reinterpret_cast<const std::uint8_t*>(line.data()), line.size()});
+}
+
 }  // namespace
 
 std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
@@ -990,32 +1000,66 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
     return nullptr;
   };
   try {
+    std::error_code ignored;
+    const std::filesystem::path model_path(options.model_path);
+    const bool is_gguf = std::filesystem::is_regular_file(model_path, ignored);
     const auto& speculative = options.speculative;
     const bool drafts =
         speculative.backend == ext::TextSpeculativeBackend::kDFlash;
     if (!drafts &&
         speculative.backend != ext::TextSpeculativeBackend::kDisabled)
       return fail("only dflash2 drafting is supported");
-    if (!options.vision_model_path.empty())
+    if (!is_gguf && !options.vision_model_path.empty()) {
       return fail(
           "the image encoder is in the model directory; "
           "leave --mmproj out");
+    }
     std::string why;
-    auto tokenizer = Tokenizer::FromDirectory(options.model_path, &why);
-    if (!tokenizer)
-      return fail(why);
+    std::unique_ptr<Tokenizer> tokenizer;
+    if (!is_gguf) {
+      tokenizer = Tokenizer::FromDirectory(options.model_path, &why);
+      if (!tokenizer)
+        return fail(why);
+    }
     const auto weights = ModelWeights::Open(options.model_path, &why);
     if (!weights)
       return fail(why);
+    if (is_gguf) {
+      tokenizer = Tokenizer::FromGguf(*weights->gguf(), &why);
+      if (!tokenizer)
+        return fail(why);
+    }
     const Config& config = weights->config;
     if (tokenizer->size() != config.vocab_size)
-      return fail("tokenizer.json and config.json differ in vocabulary");
-    auto vision_weights = vision::VisionWeights::Open(options.model_path, &why);
-    if (!vision_weights && !why.empty())
-      return fail(why);
+      return fail(is_gguf
+                      ? "GGUF tokenizer and config differ in vocabulary"
+                      : "tokenizer.json and config.json differ in vocabulary");
+    std::string model_id = "Muse-Glimmer-1.5-30B-INT4";
+    if (is_gguf) {
+      if (const auto name = weights->gguf()->GetMetadataString("general.name");
+          name && !name->empty()) {
+        model_id = std::string(*name);
+      } else if (!model_path.stem().empty()) {
+        model_id = model_path.stem().string();
+      } else {
+        model_id = "Muse-Glimmer-1.5-30B-GGUF";
+      }
+    }
     std::unique_ptr<vision::Encoder> vision;
-    if (vision_weights)
+    if (!is_gguf) {
+      auto vision_weights =
+          vision::VisionWeights::Open(options.model_path, &why);
+      if (!vision_weights && !why.empty())
+        return fail(why);
+      if (vision_weights)
+        vision = std::make_unique<vision::Encoder>(std::move(vision_weights));
+    } else if (!options.vision_model_path.empty()) {
+      auto vision_weights =
+          vision::VisionWeights::Open(options.vision_model_path, &why);
+      if (!vision_weights)
+        return fail(why.empty() ? "cannot open vision model" : why);
       vision = std::make_unique<vision::Encoder>(std::move(vision_weights));
+    }
     const std::uint32_t context =
         options.max_context != 0
             ? options.max_context
@@ -1028,12 +1072,18 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
     if (durable) {
       const auto& given = options.disk_cache;
       artifact = given.model_artifact_fingerprint.empty()
-                     ? Fingerprint(options.model_path)
+                     ? (is_gguf ? FingerprintFile(model_path)
+                                : Fingerprint(options.model_path))
                      : given.model_artifact_fingerprint;
-      if (drafts)
+      if (drafts) {
+        const std::filesystem::path draft_path(speculative.draft_model_path);
+        const bool draft_is_file =
+            std::filesystem::is_regular_file(draft_path, ignored);
         artifact += "+" + (given.draft_model_artifact_fingerprint.empty()
-                               ? Fingerprint(speculative.draft_model_path)
+                               ? (draft_is_file ? FingerprintFile(draft_path)
+                                                : Fingerprint(draft_path))
                                : given.draft_model_artifact_fingerprint);
+      }
     }
     std::unique_ptr<DraftWeights> draft_weights;
     if (drafts) {
@@ -1057,7 +1107,7 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
     auto identity = Identity(*engine, artifact);
     return std::make_shared<Runner>(std::move(engine), std::move(tokenizer),
                                     std::move(vision), std::move(identity),
-                                    durable);
+                                    durable, std::move(model_id));
   } catch (const std::exception& exception) {
     return fail(exception.what());
   }

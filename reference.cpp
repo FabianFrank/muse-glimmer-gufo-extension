@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -68,7 +69,8 @@ void Quantize(Rows& x, const ReferenceOptions& options) {
     QuantizeActivations({x[t], x.width});
 }
 
-Rows Multiply(const PackedMatrix& matrix, const Rows& x) {
+template<typename Matrix>
+Rows MultiplyBy(const Matrix& matrix, const Rows& x) {
   if (x.width != matrix.cols)
     throw std::logic_error("reference: projection width mismatch");
   Rows y(x.count, matrix.rows);
@@ -85,43 +87,63 @@ Rows Multiply(const PackedMatrix& matrix, const Rows& x) {
   return y;
 }
 
-/// Half-split rotary embedding of one head at `position`.
-void Rotate(float* head, std::uint32_t dim, std::size_t position, float theta) {
+Rows Multiply(const PackedMatrix& matrix, const Rows& x) {
+  return MultiplyBy(matrix, x);
+}
+
+/// A layer's matrix of whichever kind the model has.
+struct Projections {
+  bool gguf;
+  [[nodiscard]] Rows operator()(const PackedMatrix& packed,
+                                const GgmlMatrix& ggml, const Rows& x) const {
+    return gguf ? MultiplyBy(ggml, x) : MultiplyBy(packed, x);
+  }
+};
+
+/// Rotary embedding of one head at `position`: half-split, or of adjacent
+/// components when `interleaved`.
+void Rotate(float* head, std::uint32_t dim, std::size_t position, float theta,
+            bool interleaved = false) {
   const std::uint32_t half = dim / 2;
   for (std::uint32_t i = 0; i < half; ++i) {
     const double angle = static_cast<double>(position) *
                          std::pow(double{theta}, -double(i) / half);
     const auto c = static_cast<float>(std::cos(angle));
     const auto s = static_cast<float>(std::sin(angle));
-    const float a = head[i];
-    const float b = head[i + half];
-    head[i] = a * c - b * s;
-    head[i + half] = b * c + a * s;
+    float& low = head[interleaved ? 2 * i : i];
+    float& high = head[interleaved ? 2 * i + 1 : i + half];
+    const float a = low;
+    const float b = high;
+    low = a * c - b * s;
+    high = b * c + a * s;
   }
 }
 
 Rows Attention(const Config& c, const LayerWeights& w, std::uint32_t layer,
                Rows x, const ReferenceOptions& options) {
   Quantize(x, options);
-  Rows q = Multiply(w.q, x);
-  Rows k = Multiply(w.k, x);
-  Rows v = Multiply(w.v, x);
-  const Rows gate = Multiply(w.attn_gate, x);
+  const Projections multiply{!c.qat_rounding};
+  Rows q = multiply(w.q, w.ggml.q, x);
+  Rows k = multiply(w.k, w.ggml.k, x);
+  Rows v = multiply(w.v, w.ggml.v, x);
+  const Rows gate = multiply(w.attn_gate, w.ggml.attn_gate, x);
   const std::uint32_t dim = c.head_dim;
   for (std::size_t t = 0; t < x.count; ++t) {
     for (std::uint32_t h = 0; h < c.num_heads; ++h) {
       float* head = q[t] + std::size_t{h} * dim;
-      RmsNorm(head, dim, nullptr, c.rms_eps);
+      RmsNorm(head, dim, w.q_norm.empty() ? nullptr : w.q_norm.data(),
+              c.rms_eps);
       for (std::uint32_t i = 0; i < dim; ++i)
         head[i] *= c.qk_scale;
       if (c.IsSliding(layer))
-        Rotate(head, dim, t, c.rope_theta[layer]);
+        Rotate(head, dim, t, c.rope_theta[layer], c.interleaved_rope);
     }
     for (std::uint32_t h = 0; h < c.num_kv_heads; ++h) {
       float* head = k[t] + std::size_t{h} * dim;
-      RmsNorm(head, dim, nullptr, c.rms_eps);
+      RmsNorm(head, dim, w.k_norm.empty() ? nullptr : w.k_norm.data(),
+              c.rms_eps);
       if (c.IsSliding(layer))
-        Rotate(head, dim, t, c.rope_theta[layer]);
+        Rotate(head, dim, t, c.rope_theta[layer], c.interleaved_rope);
     }
     if (!c.IsSliding(layer) && options.int4_global_kv) {
       QuantizeKv({k[t], k.width});
@@ -171,20 +193,21 @@ Rows Attention(const Config& c, const LayerWeights& w, std::uint32_t layer,
       out[t][i] /= 1.0F + std::exp(-gate[t][i]);
   }
   Quantize(out, options);
-  return Multiply(w.o, out);
+  return multiply(w.o, w.ggml.o, out);
 }
 
-Rows FeedForward(const LayerWeights& w, Rows x,
+Rows FeedForward(const Config& c, const LayerWeights& w, Rows x,
                  const ReferenceOptions& options) {
   Quantize(x, options);
-  const Rows gate = Multiply(w.ffn_gate, x);
-  Rows hidden = Multiply(w.ffn_up, x);
+  const Projections multiply{!c.qat_rounding};
+  const Rows gate = multiply(w.ffn_gate, w.ggml.ffn_gate, x);
+  Rows hidden = multiply(w.ffn_up, w.ggml.ffn_up, x);
   for (std::size_t i = 0; i < hidden.values.size(); ++i) {
     const float g = gate.values[i];
     hidden.values[i] *= g / (1.0F + std::exp(-g));
   }
   Quantize(hidden, options);
-  return Multiply(w.ffn_down, hidden);
+  return multiply(w.ffn_down, w.ggml.ffn_down, hidden);
 }
 
 void Add(Rows& x, const Rows& y) {
@@ -262,6 +285,12 @@ void DecodeRow(const PackedMatrix& matrix, std::uint32_t row, float* out) {
   }
 }
 
+void DecodeRow(const GgmlMatrix& matrix, std::uint32_t row, float* out) {
+  if (!quant::DequantizeRow(matrix.type, matrix.data + row * matrix.RowBytes(),
+                            out, matrix.cols))
+    throw std::runtime_error("reference: cannot decode a GGUF row");
+}
+
 void QuantizeActivations(std::span<float> row) {
   float top = 0.0F;
   for (const float value : row)
@@ -297,13 +326,24 @@ void QuantizeKv(std::span<float> row) {
 
 std::vector<float> ReferenceLogits(const ModelWeights& model,
                                    std::span<const std::int32_t> tokens,
-                                   const ReferenceOptions& options) {
+                                   const ReferenceOptions& requested) {
   const Config& c = model.config;
+  // GGUF weights were not trained with the rounding.
+  ReferenceOptions options = requested;
+  if (!c.qat_rounding) {
+    options.int8_activations = false;
+    options.int4_global_kv = false;
+  }
+  const Projections multiply{!c.qat_rounding};
   Rows x(tokens.size(), c.hidden_size);
   for (std::size_t t = 0; t < tokens.size(); ++t) {
     if (tokens[t] < 0 || std::uint32_t(tokens[t]) >= c.vocab_size)
       throw std::invalid_argument("reference: token outside the vocabulary");
-    DecodeRow(model.embedding, static_cast<std::uint32_t>(tokens[t]), x[t]);
+    if (c.qat_rounding)
+      DecodeRow(model.embedding, static_cast<std::uint32_t>(tokens[t]), x[t]);
+    else
+      DecodeRow(model.ggml_embedding, static_cast<std::uint32_t>(tokens[t]),
+                x[t]);
     RmsNorm(x[t], x.width, nullptr, c.rms_eps);
   }
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
@@ -315,7 +355,7 @@ std::vector<float> ReferenceLogits(const ModelWeights& model,
     Add(x, h);
     h = x;
     RmsNorm(h, w.ffn_norm, c.rms_eps);
-    h = FeedForward(w, std::move(h), options);
+    h = FeedForward(c, w, std::move(h), options);
     RmsNorm(h, w.post_ffn_norm, c.post_norm_eps);
     Add(x, h);
     if (options.residuals != nullptr)
@@ -323,7 +363,7 @@ std::vector<float> ReferenceLogits(const ModelWeights& model,
   }
   RmsNorm(x, model.output_norm, c.rms_eps);
   Quantize(x, options);
-  Rows logits = Multiply(model.lm_head, x);
+  Rows logits = multiply(model.lm_head, model.ggml_lm_head, x);
   for (float& value : logits.values) {
     value = c.final_logit_softcap *
             std::tanh(value * c.output_multiplier / c.final_logit_softcap);
