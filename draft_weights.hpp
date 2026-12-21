@@ -33,6 +33,9 @@ struct DraftConfig {
   std::uint32_t top_k{0};           ///< 16 candidates per position
   /// Target layers whose outputs it reads: 1, 13, 25, 37, 49.
   std::vector<std::uint32_t> target_layers;
+  /// Interleaved rotary pairs (2i, 2i + 1), for GGUF drafters.
+  bool interleaved_rope{false};
+  bool is_gguf{false};
 
   [[nodiscard]] std::uint32_t QDim() const noexcept {
     return num_heads * head_dim;
@@ -48,6 +51,9 @@ struct DraftConfig {
   [[nodiscard]] static std::optional<DraftConfig> Parse(std::string_view json,
                                                         const Config& target,
                                                         std::string* error);
+  /// Reads the `dflash.*` keys of a GGUF drafter for `target`.
+  [[nodiscard]] static std::optional<DraftConfig> FromGguf(
+      const core::GgufReader& reader, const Config& target, std::string* error);
 };
 
 /// Taps of the two-row convolutions: a row and the one before it.
@@ -62,8 +68,13 @@ struct DraftConv {
   const std::uint8_t* projection{nullptr};  ///< bf16 [4 * groups][hidden]
 };
 
+struct DraftGgmlLayer {
+  GgmlMatrix q, k, v, o, ffn_gate, ffn_up, ffn_down;
+};
+
 struct DraftLayerWeights {
   PackedMatrix q, k, v, o, ffn_gate, ffn_up, ffn_down;
+  DraftGgmlLayer ggml;
   DraftConv attn_conv, ffn_conv;
   std::vector<float> attn_norm, ffn_norm, q_norm, k_norm;
 };
@@ -73,11 +84,14 @@ struct DraftLayerWeights {
 class DraftWeights {
 public:
   [[nodiscard]] static std::unique_ptr<DraftWeights> Open(
-      const std::filesystem::path& directory, const Config& target,
+      const std::filesystem::path& path, const Config& target,
       std::string* error);
 
+  [[nodiscard]] bool IsGguf() const noexcept { return gguf_ != nullptr; }
+
   DraftConfig config;
-  PackedMatrix fuse;  ///< [hidden][target layers * hidden]
+  PackedMatrix fuse;     ///< [hidden][target layers * hidden]
+  GgmlMatrix ggml_fuse;  ///< GGUF drafters
   std::vector<float> context_norm, output_norm;
   std::vector<DraftLayerWeights> layers;
   const std::uint8_t* selector{nullptr};     ///< bf16 [rank][hidden]
@@ -87,6 +101,9 @@ public:
 private:
   DraftWeights() = default;
   std::vector<platform::ReadOnlyMappedFile> shards_;
+  std::unique_ptr<core::GgufReader> gguf_;
+  /// Owned BF16 copies of F32/F16 tensors (such as conv bases) in GGUF files.
+  std::vector<std::vector<std::uint8_t>> owned_bf16_;
 };
 
 }  // namespace gufo::models::muse_glimmer

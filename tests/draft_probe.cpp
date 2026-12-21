@@ -330,9 +330,11 @@ int main(int argc, char** argv) {
   }
   try {
     std::string error;
-    const auto tokenizer = Tokenizer::FromDirectory(argv[1], &error);
-    const auto weights =
-        tokenizer ? ModelWeights::Open(argv[1], &error) : nullptr;
+    const auto weights = ModelWeights::Open(argv[1], &error);
+    const auto tokenizer = !weights ? nullptr
+                           : weights->IsGguf()
+                               ? Tokenizer::FromGguf(*weights->gguf(), &error)
+                               : Tokenizer::FromDirectory(argv[1], &error);
     const auto draft =
         weights ? DraftWeights::Open(argv[2], weights->config, &error)
                 : nullptr;

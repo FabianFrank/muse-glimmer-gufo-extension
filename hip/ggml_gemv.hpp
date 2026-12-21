@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <span>
 
 namespace gufo::models::muse_glimmer::rocm {
 
@@ -27,8 +29,9 @@ enum class GgmlKind : std::uint8_t {
 /// Bytes of a row of `cols` values; `cols` is a multiple of 256.
 [[nodiscard]] std::size_t GgmlRowBytes(GgmlKind kind, std::uint32_t cols);
 
-/// A matrix of a GGUF file in device memory, in the file's blocks. Rows are
-/// [rows][GgmlRowBytes(kind, cols)] bytes, 16-byte aligned.
+/// A matrix of a GGUF file in device memory. For `ProjectGgml`, 256-column
+/// units of kRowGroup rows are stored together (`GroupRows`), so a block reads
+/// one contiguous stream; for `EmbedGgml`, rows are in file order.
 struct DeviceGgml {
   std::uint32_t rows{0};
   std::uint32_t cols{0};
@@ -36,18 +39,36 @@ struct DeviceGgml {
   const std::uint8_t* data{nullptr};
 };
 
+/// One GGUF matrix to multiply by and where its result goes.
+struct GgmlProjection {
+  const DeviceGgml& w;
+  float* y;  ///< [activation rows][w.rows]
+};
+
 /// y = x W^T for `rows` rows of FP32 activations x [rows][w.cols], giving
-/// y [rows][w.rows]. A row of y depends on its row of x alone: products are
-/// added in an order that does not depend on `rows`, so the rows of one call
-/// equal those of calls with other widths to the last bit. Up to
-/// kMaxGemvRows rows take one pass over the weights; more take one per
-/// kMaxGemvRows rows.
-void ProjectGgml(const DeviceGgml& w, const float* x, float* y,
+/// y [rows][w.rows]. Up to kMaxGemvRows rows use one FP16-WMMA pass over the
+/// weights and are bit-identical across batch sizes 1..kMaxGemvRows; longer
+/// batches use a 128x128 tiled FP16-WMMA prefill GEMM. Projections of the same
+/// GgmlKind are fused into one launch.
+void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
                  std::uint32_t rows, hipStream_t stream);
 
+inline void ProjectGgml(std::initializer_list<GgmlProjection> projections,
+                        const float* x, std::uint32_t rows,
+                        hipStream_t stream) {
+  ProjectGgml(std::span(projections.begin(), projections.size()), x, rows,
+              stream);
+}
+
+inline void ProjectGgml(const DeviceGgml& w, const float* x, float* y,
+                        std::uint32_t rows, hipStream_t stream) {
+  const GgmlProjection one{.w = w, .y = y};
+  ProjectGgml(std::span(&one, 1), x, rows, stream);
+}
+
 /// x[r] = rms(row tokens[r] of `table`) when `normalize`, else the row
-/// itself. `tokens` is device-accessible. The table's rows are at most
-/// 8,192 wide.
+/// itself. `tokens` is device-accessible. `table` is in file (row-major) order
+/// and at most 8,192 wide.
 void EmbedGgml(const DeviceGgml& table, const std::int32_t* tokens, float* x,
                std::uint32_t rows, float eps, hipStream_t stream,
                bool normalize = true);

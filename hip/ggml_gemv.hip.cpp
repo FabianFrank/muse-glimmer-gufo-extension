@@ -8,15 +8,16 @@
 #include "hip/device.hip.hpp"
 #include "hip/layers.hpp"
 
-// Products of GGML-quantized weights with FP32 activations. A wave takes one
-// weight row; lane l decodes 8 consecutive values of each 256 of the row,
-// multiplies them by the activations and adds them in a fixed order, and the
-// lanes' sums meet in a fixed tree. Nothing here depends on the number of
-// activation rows.
+// Products of GGML-quantized weights with FP32 activations.
+//
+// Weights for ProjectGgml are in GroupRows order (kRowGroup = 128 rows,
+// 256-column super-blocks stored contiguously). Up to kMaxGemvRows (16)
+// activation rows use one FP16-WMMA pass over the weights (GemvWmmaKernel),
+// bit-identical across batch sizes 1..16. Longer batches use a 128x128 tiled
+// FP16-WMMA prefill GEMM (GemmKernel). Same-format projections passed together
+// are fused into one kernel launch.
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
-
-constexpr std::uint32_t kRowsPerBlock = kWaves;
 
 __constant__ std::int8_t kIq4Values[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -34,8 +35,35 @@ void EnsureIq3sGrid() {
   });
 }
 
+using Half16 = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using Float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
 __device__ __forceinline__ std::uint16_t Load16(const std::uint8_t* at) {
   return static_cast<std::uint16_t>(at[0] | (at[1] << 8));
+}
+
+__device__ __forceinline__ std::uint32_t Load32(const std::uint8_t* at) {
+  std::uint32_t v;
+  __builtin_memcpy(&v, at, 4);
+  return v;
+}
+
+__device__ __forceinline__ _Float16 ToHalf(float value) {
+  return __builtin_bit_cast(_Float16, SaturateToHalf(value));
+}
+
+__device__ __forceinline__ std::uint32_t Pack2Half(float a, float b) {
+  const std::uint16_t ha = __builtin_bit_cast(std::uint16_t, SaturateToHalf(a));
+  const std::uint16_t hb = __builtin_bit_cast(std::uint16_t, SaturateToHalf(b));
+  return std::uint32_t{ha} | (std::uint32_t{hb} << 16U);
+}
+
+__device__ __forceinline__ Half16 LoadHalf16(const _Float16* at) {
+  uint4 words[2] = {reinterpret_cast<const uint4*>(at)[0],
+                    reinterpret_cast<const uint4*>(at)[1]};
+  Half16 out;
+  __builtin_memcpy(&out, words, sizeof(out));
+  return out;
 }
 
 /// The scale and minimum of sub-block `s` of a Q4_K or Q5_K block.
@@ -54,39 +82,41 @@ __device__ __forceinline__ void ScaleMin(const std::uint8_t* scales,
   *min = static_cast<float>(m);
 }
 
-/// Values e .. e + 7 of a row, `e` a multiple of 8, as ggml dequantizes them.
+/// Values `at .. at + 7` inside one 256-element super-block `b` (`at` a
+/// multiple of 8, 0..248), as ggml dequantizes them.
 template<GgmlKind K>
-__device__ __forceinline__ void Decode8(const std::uint8_t* row,
-                                        std::uint32_t e, float (&out)[8]) {
+__device__ __forceinline__ void Decode8Block(const std::uint8_t* b,
+                                             std::uint32_t at,
+                                             float (&out)[8]) {
   if constexpr (K == GgmlKind::kF32) {
-    const float4 a = *reinterpret_cast<const float4*>(row + 4 * e);
-    const float4 b = *reinterpret_cast<const float4*>(row + 4 * e + 16);
+    const float4 a = *reinterpret_cast<const float4*>(b + 4 * at);
+    const float4 c = *reinterpret_cast<const float4*>(b + 4 * at + 16);
     out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w;
-    out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
+    out[4] = c.x, out[5] = c.y, out[6] = c.z, out[7] = c.w;
   } else if constexpr (K == GgmlKind::kF16) {
-    const uint4 v = *reinterpret_cast<const uint4*>(row + 2 * e);
+    const uint4 v = *reinterpret_cast<const uint4*>(b + 2 * at);
     const std::uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       out[i] = Half(static_cast<std::uint16_t>(words[i / 2] >> (16 * (i % 2))));
   } else if constexpr (K == GgmlKind::kBF16) {
-    const uint4 v = *reinterpret_cast<const uint4*>(row + 2 * e);
+    const uint4 v = *reinterpret_cast<const uint4*>(b + 2 * at);
     const std::uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       out[i] = __uint_as_float((words[i / 2] >> (16 * (i % 2))) << 16U);
   } else if constexpr (K == GgmlKind::kQ8_0) {
-    const std::uint8_t* b = row + (e / 32) * 34;
-    const float d = Half(Load16(b));
-    const auto* q = reinterpret_cast<const std::int8_t*>(b + 2 + e % 32);
+    const std::uint8_t* sb = b + (at / 32) * 34;
+    const float d = Half(Load16(sb));
+    const auto* q = reinterpret_cast<const std::int8_t*>(sb + 2 + at % 32);
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       out[i] = d * static_cast<float>(q[i]);
   } else if constexpr (K == GgmlKind::kQ4_0 || K == GgmlKind::kIQ4_NL) {
-    const std::uint8_t* b = row + (e / 32) * 18;
-    const float d = Half(Load16(b));
-    const std::uint32_t o = e % 32;
-    const std::uint8_t* q = b + 2 + (o % 16);
+    const std::uint8_t* sb = b + (at / 32) * 18;
+    const float d = Half(Load16(sb));
+    const std::uint32_t o = at % 32;
+    const std::uint8_t* q = sb + 2 + (o % 16);
     const std::uint32_t shift = o < 16 ? 0 : 4;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -96,9 +126,6 @@ __device__ __forceinline__ void Decode8(const std::uint8_t* row,
                    : d * static_cast<float>(kIq4Values[nibble]);
     }
   } else if constexpr (K == GgmlKind::kQ4_K || K == GgmlKind::kQ5_K) {
-    constexpr std::uint32_t kBytes = K == GgmlKind::kQ4_K ? 144 : 176;
-    const std::uint8_t* b = row + (e / 256) * kBytes;
-    const std::uint32_t at = e % 256;
     const std::uint32_t group = at / 64;
     const std::uint32_t half = at % 64 / 32;
     const std::uint32_t inside = at % 32;
@@ -109,18 +136,34 @@ __device__ __forceinline__ void Decode8(const std::uint8_t* row,
     ScaleMin(b + 4, sub, &sc, &m);
     const float scale = d * sc;
     const float min = dmin * m;
-    const std::uint8_t* qs = b + (K == GgmlKind::kQ4_K ? 16 : 48);
-    const std::uint8_t* qh = b + 16;
+    const std::uint8_t* qs =
+        b + (K == GgmlKind::kQ4_K ? 16 : 48) + 32 * group + inside;
+    const std::uint32_t qw0 = Load32(qs);
+    const std::uint32_t qw1 = Load32(qs + 4);
+    const std::uint32_t shift = 4 * half;
+    if constexpr (K == GgmlKind::kQ4_K) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      std::uint32_t q = (qs[32 * group + inside + i] >> (4 * half)) & 0xFU;
-      if constexpr (K == GgmlKind::kQ5_K)
-        q += ((qh[inside + i] >> sub) & 1U) << 4U;
-      out[i] = scale * static_cast<float>(q) - min;
+      for (int i = 0; i < 4; ++i) {
+        out[i] = fmaf(
+            scale, static_cast<float>((qw0 >> (8 * i + shift)) & 0xFU), -min);
+        out[4 + i] = fmaf(
+            scale, static_cast<float>((qw1 >> (8 * i + shift)) & 0xFU), -min);
+      }
+    } else {
+      const std::uint8_t* qh = b + 16 + inside;
+      const std::uint32_t hw0 = Load32(qh);
+      const std::uint32_t hw1 = Load32(qh + 4);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const std::uint32_t q0 = ((qw0 >> (8 * i + shift)) & 0xFU) |
+                                 ((((hw0 >> (8 * i)) >> sub) & 1U) << 4U);
+        const std::uint32_t q1 = ((qw1 >> (8 * i + shift)) & 0xFU) |
+                                 ((((hw1 >> (8 * i)) >> sub) & 1U) << 4U);
+        out[i] = fmaf(scale, static_cast<float>(q0), -min);
+        out[4 + i] = fmaf(scale, static_cast<float>(q1), -min);
+      }
     }
   } else if constexpr (K == GgmlKind::kQ6_K) {
-    const std::uint8_t* b = row + (e / 256) * 210;
-    const std::uint32_t at = e % 256;
     const std::uint32_t n = at / 128;
     const std::uint32_t quarter = at % 128 / 32;
     const std::uint32_t l = at % 32;
@@ -138,8 +181,6 @@ __device__ __forceinline__ void Decode8(const std::uint8_t* row,
           scale * static_cast<float>(static_cast<int>(low | high << 4U) - 32);
     }
   } else if constexpr (K == GgmlKind::kIQ3_S) {
-    const std::uint8_t* b = row + (e / 256) * 110;
-    const std::uint32_t at = e % 256;
     const std::uint32_t ib32 = at / 32;
     const std::uint32_t l = (at % 32) / 8;
     const std::uint32_t qh = b[66 + ib32];
@@ -159,8 +200,6 @@ __device__ __forceinline__ void Decode8(const std::uint8_t* row,
       out[4 + jj] = ((signs >> (4 + jj)) & 1U) ? -db * m1 : db * m1;
     }
   } else {  // kIQ4_XS
-    const std::uint8_t* b = row + (e / 256) * 136;
-    const std::uint32_t at = e % 256;
     const std::uint32_t ib = at / 32;
     const std::uint32_t j = at % 32;
     const float d = Half(Load16(b));
@@ -176,173 +215,268 @@ __device__ __forceinline__ void Decode8(const std::uint8_t* row,
   }
 }
 
-/// `R` activation rows (the first `rows` live), one wave per weight row.
-template<GgmlKind K, int R>
+struct GgmlParts {
+  struct Part {
+    const std::uint8_t* data;
+    float* y;
+    std::uint32_t rows;
+  };
+  Part at[kMaxProjections];
+  std::uint32_t count;
+};
+
+struct GgmlGroup {
+  const std::uint8_t* base;
+  float* y;
+  std::uint32_t m;
+  std::uint32_t first_row;
+  std::uint32_t tall;
+};
+
+__device__ __forceinline__ GgmlGroup FindGgmlGroup(const GgmlParts& parts,
+                                                   std::uint32_t block_m,
+                                                   std::uint32_t groups,
+                                                   std::size_t unit_bytes) {
+  for (std::uint32_t p = 0; p < parts.count; ++p) {
+    const std::uint32_t blocks = (parts.at[p].rows + kRowGroup - 1) / kRowGroup;
+    if (block_m < blocks) {
+      const std::uint32_t first = block_m * kRowGroup;
+      const std::uint32_t tall = min(kRowGroup, parts.at[p].rows - first);
+      return {
+          .base = parts.at[p].data + std::size_t{first} * groups * unit_bytes,
+          .y = parts.at[p].y,
+          .m = parts.at[p].rows,
+          .first_row = first,
+          .tall = tall};
+    }
+    block_m -= blocks;
+  }
+  return {};
+}
+
+constexpr std::size_t GgmlUnitBytes(GgmlKind kind) {
+  switch (kind) {
+    case GgmlKind::kF32:
+      return 256 * 4;
+    case GgmlKind::kF16:
+    case GgmlKind::kBF16:
+      return 256 * 2;
+    case GgmlKind::kQ4_0:
+    case GgmlKind::kIQ4_NL:
+      return 8 * 18;
+    case GgmlKind::kQ8_0:
+      return 8 * 34;
+    case GgmlKind::kIQ3_S:
+      return 110;
+    case GgmlKind::kQ4_K:
+      return 144;
+    case GgmlKind::kQ5_K:
+      return 176;
+    case GgmlKind::kQ6_K:
+      return 210;
+    case GgmlKind::kIQ4_XS:
+      return 136;
+  }
+  return 0;
+}
+
+/// Unified small-batch WMMA kernel (1..kMaxGemvRows activation rows).
+/// One block computes kRowGroup (128) weight rows across 8 waves (16 rows per
+/// wave) x 16 activation rows. For quantized formats, each wave stages its 16
+/// contiguous GroupRows blocks into wave-local LDS via coalesced 32-bit loads
+/// before decoding, eliminating uncoalesced byte-level global reads.
+template<GgmlKind K>
 __global__ void __launch_bounds__(kThreads)
-    GemvKernel(const std::uint8_t* __restrict__ w, std::size_t row_bytes,
-               const float* __restrict__ x, float* __restrict__ y,
-               std::uint32_t m, std::uint32_t cols, int rows) {
-  const std::uint32_t lane = threadIdx.x % kLanes;
-  const std::uint32_t row = blockIdx.x * kRowsPerBlock + threadIdx.x / kLanes;
-  if (row >= m)
-    return;
-  const std::uint8_t* const mine = w + std::size_t{row} * row_bytes;
-  float acc[R];
-#pragma unroll
-  for (int r = 0; r < R; ++r)
-    acc[r] = 0.0F;
-  for (std::uint32_t at = lane * 8; at < cols; at += kGroup) {
-    float values[8];
-    Decode8<K>(mine, at, values);
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      if (r < rows) {
-        const float4 a = *reinterpret_cast<const float4*>(
-            x + std::size_t{static_cast<std::uint32_t>(r)} * cols + at);
-        const float4 b = *reinterpret_cast<const float4*>(
-            x + std::size_t{static_cast<std::uint32_t>(r)} * cols + at + 4);
-        float sum = acc[r];
-        sum = fmaf(values[0], a.x, sum);
-        sum = fmaf(values[1], a.y, sum);
-        sum = fmaf(values[2], a.z, sum);
-        sum = fmaf(values[3], a.w, sum);
-        sum = fmaf(values[4], b.x, sum);
-        sum = fmaf(values[5], b.y, sum);
-        sum = fmaf(values[6], b.z, sum);
-        sum = fmaf(values[7], b.w, sum);
-        acc[r] = sum;
+    GemvWmmaKernel(GgmlParts parts, std::size_t unit_bytes,
+                   const float* __restrict__ x, std::uint32_t cols,
+                   std::uint32_t rows) {
+  constexpr std::uint32_t kTile = 16;
+  constexpr std::uint32_t kStride =
+      kGroup + 8;  // 264 halves, bank-conflict free
+  constexpr std::size_t kUnit = GgmlUnitBytes(K);
+  constexpr bool kStageBlocks = (kUnit <= 272);
+  constexpr std::size_t kWaveWords = kStageBlocks ? (kTile * kUnit + 3) / 4 : 1;
+  __shared__ _Float16 s_x[kTile][kStride];
+  __shared__ std::uint32_t s_w[kWaves][kWaveWords];
+
+  const std::uint32_t groups = cols / kGroup;
+  const GgmlGroup grp = FindGgmlGroup(parts, blockIdx.x, groups, unit_bytes);
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid / kLanes;
+  const std::uint32_t lane = tid % kLanes;
+  const std::uint32_t sub = lane % kTile;
+  const std::uint32_t half = lane / kTile;
+  const std::uint32_t w_base = wave * kTile;
+  const std::uint32_t w_local = w_base + sub;
+  const std::uint32_t wave_rows =
+      w_base < grp.tall ? min(kTile, grp.tall - w_base) : 0;
+  const bool live = w_local < grp.tall;
+
+  // Zero inactive activation rows once; active rows are overwritten per group.
+  for (std::uint32_t r = rows; r < kTile; ++r)
+    s_x[r][tid] = _Float16(0.0F);
+
+  Float8 acc{0, 0, 0, 0, 0, 0, 0, 0};
+
+  for (std::uint32_t g = 0; g < groups; ++g) {
+    for (std::uint32_t r = 0; r < rows; ++r)
+      s_x[r][tid] = ToHalf(x[std::size_t{r} * cols + g * kGroup + tid]);
+    __syncthreads();
+
+    const std::uint8_t* blk = nullptr;
+    if constexpr (kStageBlocks) {
+      if (wave_rows > 0) {
+        const std::uint8_t* const src =
+            grp.base + (std::size_t{g} * grp.tall + w_base) * kUnit;
+        const std::size_t bytes = std::size_t{wave_rows} * kUnit;
+        const std::size_t words = bytes / 4;
+        const auto* const src32 = reinterpret_cast<const std::uint32_t*>(src);
+        std::uint32_t* const dst32 = s_w[wave];
+        for (std::size_t wi = lane; wi < words; wi += kLanes)
+          dst32[wi] = src32[wi];
+        if ((bytes & 2U) != 0 && lane == 0) {
+          reinterpret_cast<std::uint16_t*>(dst32)[words * 2] =
+              *reinterpret_cast<const std::uint16_t*>(src + words * 4);
+        }
+        __builtin_amdgcn_wave_barrier();
+        if (live)
+          blk = reinterpret_cast<const std::uint8_t*>(dst32) + sub * kUnit;
       }
+    } else if (live) {
+      blk = grp.base + (std::size_t{g} * grp.tall + w_local) * kUnit;
+    }
+
+#pragma unroll 4
+    for (std::uint32_t ks = 0; ks < 16; ++ks) {
+      std::uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+      if (live) {
+        float vals[8];
+        Decode8Block<K>(blk, ks * 16 + half * 8, vals);
+        h0 = Pack2Half(vals[0], vals[1]);
+        h1 = Pack2Half(vals[2], vals[3]);
+        h2 = Pack2Half(vals[4], vals[5]);
+        h3 = Pack2Half(vals[6], vals[7]);
+      }
+      const std::uint32_t o0 = __shfl_xor(h0, 16, 32);
+      const std::uint32_t o1 = __shfl_xor(h1, 16, 32);
+      const std::uint32_t o2 = __shfl_xor(h2, 16, 32);
+      const std::uint32_t o3 = __shfl_xor(h3, 16, 32);
+      std::uint32_t words[8];
+      if (half == 0) {
+        words[0] = h0, words[1] = h1, words[2] = h2, words[3] = h3;
+        words[4] = o0, words[5] = o1, words[6] = o2, words[7] = o3;
+      } else {
+        words[0] = o0, words[1] = o1, words[2] = o2, words[3] = o3;
+        words[4] = h0, words[5] = h1, words[6] = h2, words[7] = h3;
+      }
+      Half16 a;
+      __builtin_memcpy(&a, words, sizeof(a));
+      const Half16 b = LoadHalf16(&s_x[sub][ks * 16]);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+    }
+    __syncthreads();
+  }
+
+  if (sub < rows) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i) {
+      const std::uint32_t r = wave * kTile + 2 * i + half;
+      if (r < grp.tall)
+        grp.y[std::size_t{sub} * grp.m + grp.first_row + r] = acc[i];
     }
   }
-#pragma unroll
-  for (int r = 0; r < R; ++r) {
-    const float total = WaveSum(acc[r]);
-    if (lane == 0 && r < rows)
-      y[std::size_t{static_cast<std::uint32_t>(r)} * m + row] = total;
-  }
-}
-
-template<GgmlKind K>
-void Launch(const DeviceGgml& w, const float* x, float* y, std::uint32_t rows,
-            hipStream_t stream) {
-  const std::size_t row_bytes = GgmlRowBytes(K, w.cols);
-  const std::uint32_t blocks = (w.rows + kRowsPerBlock - 1) / kRowsPerBlock;
-#define MUSE_GGML_LAUNCH(R)                          \
-  GemvKernel<K, R><<<blocks, kThreads, 0, stream>>>( \
-      w.data, row_bytes, x, y, w.rows, w.cols, static_cast<int>(rows))
-  if (rows == 1) {
-    MUSE_GGML_LAUNCH(1);
-  } else if (rows <= 2) {
-    MUSE_GGML_LAUNCH(2);
-  } else if (rows <= 4) {
-    MUSE_GGML_LAUNCH(4);
-  } else if (rows <= 8) {
-    MUSE_GGML_LAUNCH(8);
-  } else {
-    MUSE_GGML_LAUNCH(16);
-  }
-#undef MUSE_GGML_LAUNCH
-  CheckLaunch("ProjectGgml");
-}
-
-using Half16 = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
-using Float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
-
-__device__ __forceinline__ Half16 LoadHalf16(const _Float16* at) {
-  uint4 words[2] = {reinterpret_cast<const uint4*>(at)[0],
-                    reinterpret_cast<const uint4*>(at)[1]};
-  Half16 out;
-  __builtin_memcpy(&out, words, sizeof(out));
-  return out;
-}
-
-__device__ __forceinline__ _Float16 ToHalf(float value) {
-  return __builtin_bit_cast(_Float16, SaturateToHalf(value));
 }
 
 /// Tiled FP16 WMMA prefill GEMM: y[rows][m] = x[rows][cols] * W[m][cols]^T.
-/// One block computes a 64 (M) x 128 (N) tile; 8 waves arranged 4 (M) x 2 (N),
-/// each holding four 16 x 16 FP32 accumulators.
+/// One block computes a 128 (M = kRowGroup) x 128 (N) tile; 8 waves arranged
+/// 4 (M) x 2 (N), each holding 2 x 4 = 8 FP32 16x16 accumulators.
 template<GgmlKind K>
 __global__ void __launch_bounds__(kThreads)
-    GemmKernel(const std::uint8_t* __restrict__ w, std::size_t row_bytes,
-               const float* __restrict__ x, float* __restrict__ y,
-               std::uint32_t m, std::uint32_t cols, std::uint32_t rows) {
-  constexpr std::uint32_t kBm = 64;
+    GemmKernel(GgmlParts parts, std::size_t unit_bytes,
+               const float* __restrict__ x, std::uint32_t cols,
+               std::uint32_t rows) {
+  constexpr std::uint32_t kBm = kRowGroup;  // 128
   constexpr std::uint32_t kBn = 128;
   constexpr std::uint32_t kBk = 32;
-  constexpr std::uint32_t kStride = kBk + 8;  // avoids LDS bank conflicts
+  constexpr std::uint32_t kStride = kBk + 8;
   __shared__ _Float16 s_w[kBm][kStride];
   __shared__ _Float16 s_x[kBn][kStride];
 
-  const std::uint32_t m0 = blockIdx.x * kBm;
+  const std::uint32_t groups = cols / kGroup;
+  const GgmlGroup grp = FindGgmlGroup(parts, blockIdx.x, groups, unit_bytes);
   const std::uint32_t n0 = blockIdx.y * kBn;
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t wave = tid / kLanes;
   const std::uint32_t lane = tid % kLanes;
-  const std::uint32_t wm = wave / 2;  // 0..3 -> 16 M rows
-  const std::uint32_t wn = wave % 2;  // 0..1 -> 64 N tokens
+  const std::uint32_t wm = wave / 2;  // 0..3 -> 32 M rows (2 tiles)
+  const std::uint32_t wn = wave % 2;  // 0..1 -> 64 N tokens (4 tiles)
   const std::uint32_t sub = lane % 16;
   const std::uint32_t half = lane / 16;
 
-  // Cooperative load coordinates: 256 threads load 64x32 weights (1x8 each)
-  // and 128x32 activations (2x8 each).
+  // 256 threads load 128x32 weights (2 x 8 each) and 128x32 activations.
   const std::uint32_t load_row = tid / 4;        // 0..63
   const std::uint32_t load_col = (tid % 4) * 8;  // 0, 8, 16, 24
 
-  Float8 acc[4];
+  Float8 acc[2][4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
-    acc[j] = Float8{0, 0, 0, 0, 0, 0, 0, 0};
-
-  const std::uint32_t w_row = m0 + load_row;
-  const std::uint8_t* const w_ptr =
-      w_row < m ? w + std::size_t{w_row} * row_bytes : nullptr;
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      acc[i][j] = Float8{0, 0, 0, 0, 0, 0, 0, 0};
+  }
 
   for (std::uint32_t k0 = 0; k0 < cols; k0 += kBk) {
-    if (w_ptr != nullptr) {
-      float vals[8];
-      Decode8<K>(w_ptr, k0 + load_col, vals);
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        s_w[load_row][load_col + i] = ToHalf(vals[i]);
-    } else {
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        s_w[load_row][load_col + i] = _Float16(0.0F);
-    }
-
+    const std::uint32_t g = k0 / kGroup;
+    const std::uint32_t at = (k0 % kGroup) + load_col;
+    const std::uint8_t* const g_base =
+        grp.base + std::size_t{g} * grp.tall * unit_bytes;
 #pragma unroll
     for (std::uint32_t p = 0; p < 2; ++p) {
-      const std::uint32_t xr = load_row + p * 64;
-      const std::uint32_t n = n0 + xr;
+      const std::uint32_t wr = load_row + p * 64;
+      if (wr < grp.tall) {
+        float vals[8];
+        Decode8Block<K>(g_base + std::size_t{wr} * unit_bytes, at, vals);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          s_w[wr][load_col + i] = ToHalf(vals[i]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          s_w[wr][load_col + i] = _Float16(0.0F);
+      }
+
+      const std::uint32_t n = n0 + wr;
       if (n < rows) {
         const float* const xp = x + std::size_t{n} * cols + k0 + load_col;
         const float4 a = *reinterpret_cast<const float4*>(xp);
         const float4 b = *reinterpret_cast<const float4*>(xp + 4);
-        s_x[xr][load_col + 0] = ToHalf(a.x);
-        s_x[xr][load_col + 1] = ToHalf(a.y);
-        s_x[xr][load_col + 2] = ToHalf(a.z);
-        s_x[xr][load_col + 3] = ToHalf(a.w);
-        s_x[xr][load_col + 4] = ToHalf(b.x);
-        s_x[xr][load_col + 5] = ToHalf(b.y);
-        s_x[xr][load_col + 6] = ToHalf(b.z);
-        s_x[xr][load_col + 7] = ToHalf(b.w);
+        s_x[wr][load_col + 0] = ToHalf(a.x);
+        s_x[wr][load_col + 1] = ToHalf(a.y);
+        s_x[wr][load_col + 2] = ToHalf(a.z);
+        s_x[wr][load_col + 3] = ToHalf(a.w);
+        s_x[wr][load_col + 4] = ToHalf(b.x);
+        s_x[wr][load_col + 5] = ToHalf(b.y);
+        s_x[wr][load_col + 6] = ToHalf(b.z);
+        s_x[wr][load_col + 7] = ToHalf(b.w);
       } else {
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-          s_x[xr][load_col + i] = _Float16(0.0F);
+          s_x[wr][load_col + i] = _Float16(0.0F);
       }
     }
     __syncthreads();
 
 #pragma unroll
     for (std::uint32_t ks = 0; ks < 2; ++ks) {
-      const Half16 a = LoadHalf16(&s_w[wm * 16 + sub][ks * 16]);
+      const Half16 a0 = LoadHalf16(&s_w[wm * 32 + sub][ks * 16]);
+      const Half16 a1 = LoadHalf16(&s_w[wm * 32 + 16 + sub][ks * 16]);
 #pragma unroll
       for (std::uint32_t j = 0; j < 4; ++j) {
         const Half16 b = LoadHalf16(&s_x[wn * 64 + j * 16 + sub][ks * 16]);
-        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[j]);
+        acc[0][j] =
+            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc[0][j]);
+        acc[1][j] =
+            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc[1][j]);
       }
     }
     __syncthreads();
@@ -353,35 +487,40 @@ __global__ void __launch_bounds__(kThreads)
     const std::uint32_t n = n0 + wn * 64 + j * 16 + sub;
     if (n < rows) {
 #pragma unroll
-      for (std::uint32_t i = 0; i < 8; ++i) {
-        const std::uint32_t r = m0 + wm * 16 + 2 * i + half;
-        if (r < m)
-          y[std::size_t{n} * m + r] = acc[j][i];
+      for (std::uint32_t mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          const std::uint32_t r = wm * 32 + mi * 16 + 2 * i + half;
+          if (r < grp.tall)
+            grp.y[std::size_t{n} * grp.m + grp.first_row + r] = acc[mi][j][i];
+        }
       }
     }
   }
 }
 
 template<GgmlKind K>
-void Run(const DeviceGgml& w, const float* x, float* y, std::uint32_t rows,
-         hipStream_t stream) {
+void RunParts(const GgmlParts& parts, std::uint32_t total_blocks,
+              const float* x, std::uint32_t cols, std::uint32_t rows,
+              hipStream_t stream) {
+  const std::size_t unit_bytes = GgmlRowBytes(K, kGroup);
   if (rows <= kMaxGemvRows) {
-    Launch<K>(w, x, y, rows, stream);
-    return;
+    GemvWmmaKernel<K><<<total_blocks, kThreads, 0, stream>>>(parts, unit_bytes,
+                                                             x, cols, rows);
+  } else {
+    const dim3 grid(total_blocks, (rows + 127) / 128);
+    GemmKernel<K>
+        <<<grid, kThreads, 0, stream>>>(parts, unit_bytes, x, cols, rows);
   }
-  const std::size_t row_bytes = GgmlRowBytes(K, w.cols);
-  const dim3 grid((w.rows + 63) / 64, (rows + 127) / 128);
-  GemmKernel<K><<<grid, kThreads, 0, stream>>>(w.data, row_bytes, x, y, w.rows,
-                                               w.cols, rows);
   CheckLaunch("ProjectGgml");
 }
 
-/// One block per token.
+/// One block per token; `table` is in file (row-major) order.
 template<GgmlKind K>
 __global__ void __launch_bounds__(kThreads)
     EmbedKernel(const std::uint8_t* __restrict__ table, std::size_t row_bytes,
-                const std::int32_t* __restrict__ tokens, float* x,
-                std::uint32_t cols, float eps, bool normalize) {
+                std::size_t unit_bytes, const std::int32_t* __restrict__ tokens,
+                float* x, std::uint32_t cols, float eps, bool normalize) {
   __shared__ float scratch[kWaves];
   const std::uint8_t* const row =
       table + static_cast<std::size_t>(tokens[blockIdx.x]) * row_bytes;
@@ -389,7 +528,7 @@ __global__ void __launch_bounds__(kThreads)
   float squares = 0.0F;
   for (std::uint32_t at = threadIdx.x * 8; at < cols; at += kThreads * 8) {
     float values[8];
-    Decode8<K>(row, at, values);
+    Decode8Block<K>(row + (at / kGroup) * unit_bytes, at % kGroup, values);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       out[at + i] = values[i];
@@ -410,8 +549,9 @@ __global__ void __launch_bounds__(kThreads)
 template<GgmlKind K>
 void Embed(const DeviceGgml& t, const std::int32_t* tokens, float* x,
            std::uint32_t rows, float eps, hipStream_t stream, bool normalize) {
-  EmbedKernel<K><<<rows, kThreads, 0, stream>>>(
-      t.data, GgmlRowBytes(K, t.cols), tokens, x, t.cols, eps, normalize);
+  EmbedKernel<K><<<rows, kThreads, 0, stream>>>(t.data, GgmlRowBytes(K, t.cols),
+                                                GgmlRowBytes(K, kGroup), tokens,
+                                                x, t.cols, eps, normalize);
   CheckLaunch("EmbedGgml");
 }
 
@@ -482,12 +622,41 @@ std::size_t GgmlRowBytes(GgmlKind kind, std::uint32_t cols) {
   }                                         \
   throw std::invalid_argument("muse_glimmer: unsupported GGML type")
 
-void ProjectGgml(const DeviceGgml& w, const float* x, float* y,
+void DispatchParts(GgmlKind RunParts_kind, const GgmlParts& parts,
+                   std::uint32_t total_blocks, const float* x,
+                   std::uint32_t cols, std::uint32_t rows, hipStream_t stream) {
+  MUSE_GGML_DISPATCH(RunParts, parts, total_blocks, x, cols, rows, stream);
+}
+
+void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
                  std::uint32_t rows, hipStream_t stream) {
-  if (w.cols % kGroup != 0 || rows == 0)
+  if (projections.empty() || projections.size() > kMaxProjections || rows == 0)
     throw std::invalid_argument("muse_glimmer: unsupported GGML projection");
-  const GgmlKind Run_kind = w.kind;
-  MUSE_GGML_DISPATCH(Run, w, x, y, rows, stream);
+  const std::uint32_t cols = projections[0].w.cols;
+  if (cols % kGroup != 0)
+    throw std::invalid_argument("muse_glimmer: unsupported GGML projection");
+  for (const auto& p : projections) {
+    if (p.w.cols != cols)
+      throw std::invalid_argument("muse_glimmer: mismatched projection width");
+  }
+  bool done[kMaxProjections] = {};
+  for (std::size_t i = 0; i < projections.size(); ++i) {
+    if (done[i])
+      continue;
+    const GgmlKind kind = projections[i].w.kind;
+    GgmlParts parts{};
+    std::uint32_t total_blocks = 0;
+    for (std::size_t j = i; j < projections.size(); ++j) {
+      if (done[j] || projections[j].w.kind != kind)
+        continue;
+      done[j] = true;
+      parts.at[parts.count++] = {.data = projections[j].w.data,
+                                 .y = projections[j].y,
+                                 .rows = projections[j].w.rows};
+      total_blocks += (projections[j].w.rows + kRowGroup - 1) / kRowGroup;
+    }
+    DispatchParts(kind, parts, total_blocks, x, cols, rows, stream);
+  }
 }
 
 void EmbedGgml(const DeviceGgml& table, const std::int32_t* tokens, float* x,

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/platform/mapped_file.hpp>
 #include <memory>
 #include <optional>
@@ -61,14 +62,19 @@ struct QuantizedMatrix {
   const std::uint8_t* codes{nullptr};
   const std::uint8_t* scale{nullptr};
   const std::uint8_t* minimum{nullptr};
+  /// GGUF mmproj files: when non-null, rows are decoded from GGML storage.
+  core::GgmlType ggml_type{core::GgmlType::kF32};
+  const std::uint8_t* ggml_data{nullptr};
 };
 void DecodeRow(const QuantizedMatrix& matrix, std::uint32_t row, float* out);
 
-/// bfloat16 [rows][cols].
+/// bfloat16 [rows][cols] (or GGML-stored rows when `ggml_data` is non-null).
 struct BrainMatrix {
   std::uint32_t rows{0};
   std::uint32_t cols{0};
   const std::uint8_t* data{nullptr};
+  core::GgmlType ggml_type{core::GgmlType::kF32};
+  const std::uint8_t* ggml_data{nullptr};
 };
 void DecodeRow(const BrainMatrix& matrix, std::uint32_t row, float* out);
 
@@ -105,6 +111,7 @@ public:
 private:
   VisionWeights() = default;
   std::vector<platform::ReadOnlyMappedFile> shards_;
+  std::unique_ptr<core::GgufReader> gguf_;
 };
 
 }  // namespace gufo::models::muse_glimmer::vision

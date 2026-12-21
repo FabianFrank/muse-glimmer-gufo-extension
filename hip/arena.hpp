@@ -71,8 +71,18 @@ public:
         AddGrouped(m.offset, m.rows, m.cols / kGroupSize, 2));
     return out;
   }
-  /// A GGUF matrix as the file has it.
+  /// A GGUF matrix in GroupRows order, for ProjectGgml.
   DeviceGgml Add(const GgmlMatrix& m) {
+    DeviceGgml out{.rows = m.rows, .cols = m.cols, .kind = KindOf(m.type)};
+    if (GgmlRowBytes(out.kind, m.cols) != m.RowBytes())
+      throw std::runtime_error("weight upload: unexpected GGML row size");
+    const std::size_t unit = GgmlRowBytes(out.kind, kGroupSize);
+    out.data = static_cast<const std::uint8_t*>(
+        AddGrouped(m.data, m.rows, m.cols / kGroupSize, unit));
+    return out;
+  }
+  /// A GGUF matrix in the file's order, for EmbedGgml.
+  DeviceGgml AddTable(const GgmlMatrix& m) {
     DeviceGgml out{.rows = m.rows, .cols = m.cols, .kind = KindOf(m.type)};
     if (GgmlRowBytes(out.kind, m.cols) != m.RowBytes())
       throw std::runtime_error("weight upload: unexpected GGML row size");

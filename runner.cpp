@@ -1009,12 +1009,7 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
     if (!drafts &&
         speculative.backend != ext::TextSpeculativeBackend::kDisabled)
       return fail("only dflash2 drafting is supported");
-    if (is_gguf) {
-      if (drafts)
-        return fail("DFlash2 drafting is not yet supported for GGUF models");
-      if (!options.vision_model_path.empty())
-        return fail("vision (--mmproj) is not yet supported for GGUF models");
-    } else if (!options.vision_model_path.empty()) {
+    if (!is_gguf && !options.vision_model_path.empty()) {
       return fail(
           "the image encoder is in the model directory; "
           "leave --mmproj out");
@@ -1058,6 +1053,12 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
         return fail(why);
       if (vision_weights)
         vision = std::make_unique<vision::Encoder>(std::move(vision_weights));
+    } else if (!options.vision_model_path.empty()) {
+      auto vision_weights =
+          vision::VisionWeights::Open(options.vision_model_path, &why);
+      if (!vision_weights)
+        return fail(why.empty() ? "cannot open vision model" : why);
+      vision = std::make_unique<vision::Encoder>(std::move(vision_weights));
     }
     const std::uint32_t context =
         options.max_context != 0
@@ -1074,10 +1075,15 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
                      ? (is_gguf ? FingerprintFile(model_path)
                                 : Fingerprint(options.model_path))
                      : given.model_artifact_fingerprint;
-      if (drafts)
+      if (drafts) {
+        const std::filesystem::path draft_path(speculative.draft_model_path);
+        const bool draft_is_file =
+            std::filesystem::is_regular_file(draft_path, ignored);
         artifact += "+" + (given.draft_model_artifact_fingerprint.empty()
-                               ? Fingerprint(speculative.draft_model_path)
+                               ? (draft_is_file ? FingerprintFile(draft_path)
+                                                : Fingerprint(draft_path))
                                : given.draft_model_artifact_fingerprint);
+      }
     }
     std::unique_ptr<DraftWeights> draft_weights;
     if (drafts) {

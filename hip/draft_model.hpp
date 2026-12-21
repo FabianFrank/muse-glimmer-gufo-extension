@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "draft_weights.hpp"
+#include "hip/ggml_gemv.hpp"
 #include "hip/packed_gemv.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -20,6 +21,7 @@ struct DeviceConv {
 
 struct DraftLayer {
   DeviceMatrix q, k, v, o, ffn_gate, ffn_up, ffn_down;
+  DeviceGgml gq, gk, gv, go, gffn_gate, gffn_up, gffn_down;
   DeviceConv attn_conv, ffn_conv;
   const float* attn_norm{nullptr};
   const float* ffn_norm{nullptr};
@@ -45,6 +47,7 @@ public:
   /// The fusing matrix, split by target layer so that each layer's features
   /// get their own activation scale.
   std::vector<DeviceMatrix> fuse;
+  std::vector<DeviceGgml> gfuse;  ///< GGUF drafters
   const float* context_norm{nullptr};
   const float* output_norm{nullptr};
   std::vector<DraftLayer> layers;

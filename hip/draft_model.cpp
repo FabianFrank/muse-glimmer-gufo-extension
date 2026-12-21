@@ -34,9 +34,28 @@ struct Columns {
   PackedMatrix view;
 };
 
+/// Columns [part * cols, (part + 1) * cols) of a GGUF matrix `m`, owned.
+struct GgmlColumns {
+  GgmlColumns(const GgmlMatrix& m, std::uint32_t part, std::uint32_t cols) {
+    const std::size_t full_row = m.RowBytes();
+    const std::size_t part_row = core::EncodedSizeBytes(m.type, cols);
+    bytes.resize(std::size_t{m.rows} * part_row);
+    for (std::size_t r = 0; r < m.rows; ++r) {
+      std::memcpy(&bytes[r * part_row],
+                  m.data + r * full_row + std::size_t{part} * part_row,
+                  part_row);
+    }
+    view = {.rows = m.rows, .cols = cols, .type = m.type, .data = bytes.data()};
+  }
+  std::vector<std::uint8_t> bytes;
+  GgmlMatrix view;
+};
+
 void Place(const DraftWeights& weights, const std::vector<Columns>& fuse,
-           Arena& arena, DraftModel* out) {
+           const std::vector<GgmlColumns>& gfuse, Arena& arena,
+           DraftModel* out) {
   const DraftConfig& c = weights.config;
+  const bool gguf = weights.IsGguf();
   const auto brain = [&](const std::uint8_t* data, std::size_t count) {
     return static_cast<const std::uint16_t*>(arena.Add(data, count * 2));
   };
@@ -51,8 +70,14 @@ void Place(const DraftWeights& weights, const std::vector<Columns>& fuse,
             .projection = grouped(from.projection, parts * c.ConvGroups())};
   };
   out->fuse.clear();
-  for (const Columns& part : fuse)
-    out->fuse.push_back(arena.Add(part.view));
+  out->gfuse.clear();
+  if (gguf) {
+    for (const GgmlColumns& part : gfuse)
+      out->gfuse.push_back(arena.Add(part.view));
+  } else {
+    for (const Columns& part : fuse)
+      out->fuse.push_back(arena.Add(part.view));
+  }
   out->context_norm = arena.Add(weights.context_norm);
   out->output_norm = arena.Add(weights.output_norm);
   out->turns = arena.AddTurns(c.rope_theta);
@@ -63,13 +88,23 @@ void Place(const DraftWeights& weights, const std::vector<Columns>& fuse,
   out->layers.clear();
   for (const DraftLayerWeights& w : weights.layers) {
     DraftLayer layer;
-    layer.q = arena.Add(w.q);
-    layer.k = arena.Add(w.k);
-    layer.v = arena.Add(w.v);
-    layer.o = arena.Add(w.o);
-    layer.ffn_gate = arena.Add(w.ffn_gate);
-    layer.ffn_up = arena.Add(w.ffn_up);
-    layer.ffn_down = arena.Add(w.ffn_down);
+    if (gguf) {
+      layer.gq = arena.Add(w.ggml.q);
+      layer.gk = arena.Add(w.ggml.k);
+      layer.gv = arena.Add(w.ggml.v);
+      layer.go = arena.Add(w.ggml.o);
+      layer.gffn_gate = arena.Add(w.ggml.ffn_gate);
+      layer.gffn_up = arena.Add(w.ggml.ffn_up);
+      layer.gffn_down = arena.Add(w.ggml.ffn_down);
+    } else {
+      layer.q = arena.Add(w.q);
+      layer.k = arena.Add(w.k);
+      layer.v = arena.Add(w.v);
+      layer.o = arena.Add(w.o);
+      layer.ffn_gate = arena.Add(w.ffn_gate);
+      layer.ffn_up = arena.Add(w.ffn_up);
+      layer.ffn_down = arena.Add(w.ffn_down);
+    }
     layer.attn_conv = conv(w.attn_conv);
     layer.ffn_conv = conv(w.ffn_conv);
     layer.attn_norm = arena.Add(w.attn_norm);
@@ -104,11 +139,17 @@ std::unique_ptr<DraftModel> DraftModel::Upload(const DraftWeights& weights,
   model->config = c;
   try {
     std::vector<Columns> fuse;
-    for (std::uint32_t i = 0; i < c.target_layers.size(); ++i)
-      fuse.emplace_back(weights.fuse, i, c.hidden_size);
+    std::vector<GgmlColumns> gfuse;
+    if (weights.IsGguf()) {
+      for (std::uint32_t i = 0; i < c.target_layers.size(); ++i)
+        gfuse.emplace_back(weights.ggml_fuse, i, c.hidden_size);
+    } else {
+      for (std::uint32_t i = 0; i < c.target_layers.size(); ++i)
+        fuse.emplace_back(weights.fuse, i, c.hidden_size);
+    }
     // Columns' views point into their own vectors, which moves keep.
     Arena measure(nullptr);
-    Place(weights, fuse, measure, model.get());
+    Place(weights, fuse, gfuse, measure, model.get());
     model->bytes = measure.size();
     if (hipMalloc(&model->allocation_, model->bytes) != hipSuccess) {
       model->allocation_ = nullptr;
@@ -116,7 +157,7 @@ std::unique_ptr<DraftModel> DraftModel::Upload(const DraftWeights& weights,
                   " MiB of weights");
     }
     Arena arena(static_cast<std::uint8_t*>(model->allocation_));
-    Place(weights, fuse, arena, model.get());
+    Place(weights, fuse, gfuse, arena, model.get());
   } catch (const std::exception& exception) {
     return fail(exception.what());
   }

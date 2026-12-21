@@ -1,10 +1,19 @@
 #include "draft_weights.hpp"
 
+#include <bit>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <fstream>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/gguf_reader.hpp>
 #include <iterator>
+#include <limits>
+#include <span>
+#include <system_error>
 #include <utility>
+#include <variant>
 
 #include "json_fields.hpp"
 #include "tensor_files.hpp"
@@ -80,7 +89,177 @@ DraftConfig ParseOrThrow(std::string_view text, const Config& target) {
   return c;
 }
 
+std::uint32_t GgufCount(const core::GgufReader& reader,
+                        const std::string& key) {
+  const auto value = reader.GetMetadataUint32(key);
+  if (!value || *value == 0 ||
+      *value > std::numeric_limits<std::int32_t>::max())
+    throw std::runtime_error(key + " is missing or not a positive integer");
+  return *value;
+}
+
+float GgufReal(const core::GgufReader& reader, const std::string& key) {
+  const auto value = reader.GetMetadataFloat32(key);
+  if (!value || !std::isfinite(*value) || *value <= 0.0F)
+    throw std::runtime_error(key + " is missing or not a positive number");
+  return *value;
+}
+
+bool HasTrailingOnes(std::span<const std::uint64_t> dims, std::size_t from) {
+  for (std::size_t i = from; i < dims.size(); ++i) {
+    if (dims[i] != 1)
+      return false;
+  }
+  return true;
+}
+
+DraftConfig FromGgufOrThrow(const core::GgufReader& reader,
+                            const Config& target) {
+  constexpr std::string_view kPrefix = "dflash";
+  Require(reader.GetMetadataString("general.architecture") == kPrefix,
+          "general.architecture is not dflash");
+  const auto key = [&](const char* name) {
+    return std::string(kPrefix) + "." + name;
+  };
+  DraftConfig c;
+  c.num_layers = GgufCount(reader, key("block_count"));
+  c.hidden_size = GgufCount(reader, key("embedding_length"));
+  c.ffn_size = GgufCount(reader, key("feed_forward_length"));
+  c.num_heads = GgufCount(reader, key("attention.head_count"));
+  c.num_kv_heads = GgufCount(reader, key("attention.head_count_kv"));
+  c.head_dim = GgufCount(reader, key("attention.key_length"));
+  Require(GgufCount(reader, key("attention.value_length")) == c.head_dim,
+          "key and value lengths differ");
+  c.vocab_size = target.vocab_size;
+  c.sliding_window = GgufCount(reader, key("attention.sliding_window"));
+  c.rms_eps = GgufReal(reader, key("attention.layer_norm_rms_epsilon"));
+  c.rope_theta = GgufReal(reader, key("rope.freq_base"));
+  c.block_size = GgufCount(reader, key("block_size"));
+  c.conv_group = GgufCount(reader, key("conv_group_size"));
+  c.rank = GgufCount(reader, key("selector_rank"));
+  c.top_k = GgufCount(reader, key("selector_top_k"));
+  Require(GgufCount(reader, key("conv_kernel_size")) == kConvTaps,
+          "conv_kernel_size is not 2");
+  const auto mask = reader.GetMetadataUint32("tokenizer.ggml.mask_token_id");
+  Require(mask.has_value() && *mask < c.vocab_size,
+          "missing or invalid tokenizer.ggml.mask_token_id");
+  c.mask_token = static_cast<std::int32_t>(*mask);
+
+  // GGUF dflash.target_layers records 1-based target layer inputs (e.g.
+  // [2, 14, 26, 38, 50]), which are the outputs of 0-based layers [1, 13, ...].
+  const auto* meta = reader.FindMetadata(key("target_layers"));
+  Require(meta != nullptr, "missing dflash.target_layers");
+  std::vector<std::uint64_t> raw_layers;
+  if (const auto* u = std::get_if<std::vector<std::uint64_t>>(&meta->value)) {
+    raw_layers = *u;
+  } else if (const auto* s =
+                 std::get_if<std::vector<std::int64_t>>(&meta->value)) {
+    for (const auto v : *s) {
+      Require(v > 0, "invalid dflash.target_layers entry");
+      raw_layers.push_back(static_cast<std::uint64_t>(v));
+    }
+  }
+  Require(!raw_layers.empty(), "dflash.target_layers is empty");
+  for (const std::uint64_t entry : raw_layers) {
+    Require(entry >= 1 && entry <= target.num_layers,
+            "dflash.target_layers out of range for target model");
+    const auto id = static_cast<std::uint32_t>(entry - 1);
+    Require(c.target_layers.empty() || id > c.target_layers.back(),
+            "dflash.target_layers are not ascending");
+    c.target_layers.push_back(id);
+  }
+  Require(c.hidden_size == target.hidden_size, "it drafts for another model");
+  Require(c.block_size > 1 && c.top_k <= c.vocab_size, "invalid dflash config");
+  Require(c.num_heads % c.num_kv_heads == 0 && c.head_dim % 2 == 0 &&
+              c.hidden_size % c.conv_group == 0 &&
+              c.ffn_size % kGroupSize == 0 && c.QDim() % kGroupSize == 0,
+          "unsupported dimensions");
+  c.interleaved_rope = true;
+  c.is_gguf = true;
+  return c;
+}
+
+GgmlMatrix GgufMatrix(const core::GgufReader& reader, const std::string& name,
+                      std::uint32_t rows, std::uint32_t cols) {
+  const core::GgufTensorInfo* tensor = reader.FindTensor(name);
+  if (tensor == nullptr)
+    throw std::runtime_error("missing tensor " + name);
+  if (!tensor->sized || tensor->dimensions.size() < 2 ||
+      tensor->dimensions[0] != cols || tensor->dimensions[1] != rows ||
+      !HasTrailingOnes(tensor->dimensions, 2))
+    throw std::runtime_error("tensor " + name + " has an unexpected shape");
+  if (!SupportedGgmlType(tensor->type))
+    throw std::runtime_error("tensor " + name + " has an unsupported type");
+  GgmlMatrix m{.rows = rows,
+               .cols = cols,
+               .type = tensor->type,
+               .data = static_cast<const std::uint8_t*>(tensor->data)};
+  if (m.RowBytes() == 0 || m.SizeBytes() != tensor->size_bytes)
+    throw std::runtime_error("tensor " + name + " has an unexpected size");
+  return m;
+}
+
+std::vector<float> GgufVector(const core::GgufReader& reader,
+                              const std::string& name, std::uint32_t size) {
+  const core::GgufTensorInfo* tensor = reader.FindTensor(name);
+  if (tensor == nullptr)
+    throw std::runtime_error("missing tensor " + name);
+  if (!tensor->sized || tensor->dimensions.empty() ||
+      tensor->dimensions[0] != size || !HasTrailingOnes(tensor->dimensions, 1))
+    throw std::runtime_error("tensor " + name + " has an unexpected shape");
+  std::vector<float> out(size);
+  if (!quant::DequantizeRow(tensor->type, tensor->data, out.data(), size))
+    throw std::runtime_error("cannot read tensor " + name);
+  return out;
+}
+
+const std::uint8_t* GgufBrain(const core::GgufReader& reader,
+                              const std::string& name,
+                              std::initializer_list<std::uint64_t> dims,
+                              std::vector<std::vector<std::uint8_t>>* owned) {
+  const core::GgufTensorInfo* tensor = reader.FindTensor(name);
+  if (tensor == nullptr)
+    throw std::runtime_error("missing tensor " + name);
+  if (!tensor->sized || tensor->dimensions.size() < dims.size() ||
+      !HasTrailingOnes(tensor->dimensions, dims.size()))
+    throw std::runtime_error("tensor " + name + " has an unexpected shape");
+  std::size_t idx = 0;
+  std::size_t total = 1;
+  for (const std::uint64_t d : dims) {
+    if (tensor->dimensions[idx++] != d)
+      throw std::runtime_error("tensor " + name + " has an unexpected shape");
+    total *= d;
+  }
+  if (tensor->type == core::GgmlType::kBF16)
+    return static_cast<const std::uint8_t*>(tensor->data);
+  // Convert F32/F16/quantized tensor (e.g. F32 conv bases) to BF16.
+  std::vector<float> floats(total);
+  if (!quant::DequantizeRow(tensor->type, tensor->data, floats.data(), total))
+    throw std::runtime_error("cannot decode tensor " + name);
+  std::vector<std::uint8_t> bf16(total * 2);
+  for (std::size_t i = 0; i < total; ++i) {
+    const auto bits = std::bit_cast<std::uint32_t>(floats[i]);
+    const auto rounded = static_cast<std::uint16_t>(
+        (bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+    std::memcpy(&bf16[2 * i], &rounded, 2);
+  }
+  owned->push_back(std::move(bf16));
+  return owned->back().data();
+}
+
 }  // namespace
+
+std::optional<DraftConfig> DraftConfig::FromGguf(const core::GgufReader& reader,
+                                                 const Config& target,
+                                                 std::string* error) {
+  try {
+    return FromGgufOrThrow(reader, target);
+  } catch (const std::exception& failure) {
+    if (error != nullptr)
+      *error = std::string("drafter gguf: ") + failure.what();
+    return std::nullopt;
+  }
+}
 
 std::optional<DraftConfig> DraftConfig::Parse(std::string_view json,
                                               const Config& target,
@@ -95,8 +274,82 @@ std::optional<DraftConfig> DraftConfig::Parse(std::string_view json,
 }
 
 std::unique_ptr<DraftWeights> DraftWeights::Open(
-    const std::filesystem::path& directory, const Config& target,
+    const std::filesystem::path& path, const Config& target,
     std::string* error) {
+  std::error_code ignored;
+  if (std::filesystem::is_regular_file(path, ignored)) {
+    try {
+      std::unique_ptr<DraftWeights> out(new DraftWeights());
+      out->gguf_ = core::GgufReader::OpenFile(path, error);
+      if (!out->gguf_)
+        return nullptr;
+      const core::GgufReader& reader = *out->gguf_;
+      auto config = DraftConfig::FromGguf(reader, target, error);
+      if (!config)
+        return nullptr;
+      const DraftConfig& c = *config;
+      const std::uint64_t hidden = c.hidden_size;
+      const auto fused =
+          c.hidden_size * static_cast<std::uint32_t>(c.target_layers.size());
+      out->ggml_fuse = GgufMatrix(reader, "fc.weight", c.hidden_size, fused);
+      out->context_norm =
+          GgufVector(reader, "enc.output_norm.weight", c.hidden_size);
+      out->output_norm =
+          GgufVector(reader, "output_norm.weight", c.hidden_size);
+      out->selector = GgufBrain(reader, "selector_hidden.weight",
+                                {hidden, c.rank}, &out->owned_bf16_);
+      out->predecessor = GgufBrain(reader, "selector_predecessor.weight",
+                                   {c.rank, c.vocab_size}, &out->owned_bf16_);
+      out->successor = GgufBrain(reader, "selector_successor.weight",
+                                 {c.rank, c.vocab_size}, &out->owned_bf16_);
+      for (std::uint32_t i = 0; i < c.num_layers; ++i) {
+        const std::string blk = "blk." + std::to_string(i) + ".";
+        const auto conv = [&](const std::string& kind) -> DraftConv {
+          return {.base = GgufBrain(reader, blk + kind + "_conv_base",
+                                    {hidden, kConvTaps, 2}, &out->owned_bf16_),
+                  .projection = GgufBrain(
+                      reader, blk + kind + "_conv_proj.weight",
+                      {hidden, std::uint64_t{2} * kConvTaps * c.ConvGroups()},
+                      &out->owned_bf16_)};
+        };
+        DraftLayerWeights layer;
+        layer.ggml = {
+            .q = GgufMatrix(reader, blk + "attn_q.weight", c.QDim(),
+                            c.hidden_size),
+            .k = GgufMatrix(reader, blk + "attn_k.weight", c.KvDim(),
+                            c.hidden_size),
+            .v = GgufMatrix(reader, blk + "attn_v.weight", c.KvDim(),
+                            c.hidden_size),
+            .o = GgufMatrix(reader, blk + "attn_output.weight", c.hidden_size,
+                            c.QDim()),
+            .ffn_gate = GgufMatrix(reader, blk + "ffn_gate.weight", c.ffn_size,
+                                   c.hidden_size),
+            .ffn_up = GgufMatrix(reader, blk + "ffn_up.weight", c.ffn_size,
+                                 c.hidden_size),
+            .ffn_down = GgufMatrix(reader, blk + "ffn_down.weight",
+                                   c.hidden_size, c.ffn_size),
+        };
+        layer.attn_conv = conv("attn");
+        layer.ffn_conv = conv("ffn");
+        layer.attn_norm =
+            GgufVector(reader, blk + "attn_norm.weight", c.hidden_size);
+        layer.ffn_norm =
+            GgufVector(reader, blk + "ffn_norm.weight", c.hidden_size);
+        layer.q_norm =
+            GgufVector(reader, blk + "attn_q_norm.weight", c.head_dim);
+        layer.k_norm =
+            GgufVector(reader, blk + "attn_k_norm.weight", c.head_dim);
+        out->layers.push_back(std::move(layer));
+      }
+      out->config = std::move(*config);
+      return out;
+    } catch (const std::exception& failure) {
+      if (error != nullptr)
+        *error = std::string("drafter: ") + failure.what();
+      return nullptr;
+    }
+  }
+  const std::filesystem::path& directory = path;
   try {
     std::ifstream file(directory / "config.json", std::ios::binary);
     if (!file)

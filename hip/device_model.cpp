@@ -13,7 +13,7 @@ void Place(const ModelWeights& weights, Arena& arena, DeviceModel* out) {
   const Config& c = weights.config;
   const bool gguf = weights.IsGguf();
   if (gguf) {
-    out->gembedding = arena.Add(weights.ggml_embedding);
+    out->gembedding = arena.AddTable(weights.ggml_embedding);
     out->glm_head = arena.Add(weights.ggml_lm_head);
   } else {
     out->embedding = arena.AddTable(weights.embedding);

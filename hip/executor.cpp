@@ -209,10 +209,8 @@ void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
   // xn_ holds the normalized attention input.
-  ProjectGgml(w.gq, xn_, q_, rows, stream_);
-  ProjectGgml(w.gk, xn_, k_, rows, stream_);
-  ProjectGgml(w.gv, xn_, v_, rows, stream_);
-  ProjectGgml(w.gattn_gate, xn_, attn_gate_, rows, stream_);
+  ProjectGgml({{w.gq, q_}, {w.gk, k_}, {w.gv, v_}, {w.gattn_gate, attn_gate_}},
+              xn_, rows, stream_);
   std::size_t row = 0;
   for (const Run& run : runs) {
     const KvView& view = run.cache->layers[index];
@@ -259,8 +257,7 @@ void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
                    .cols = c.hidden_size,
                    .out_float = xn_};
   AddNormQuantize(norm, stream_);
-  ProjectGgml(w.gffn_gate, xn_, gate_, rows, stream_);
-  ProjectGgml(w.gffn_up, xn_, up_, rows, stream_);
+  ProjectGgml({{w.gffn_gate, gate_}, {w.gffn_up, up_}}, xn_, rows, stream_);
   SwiGluFloat(gate_, up_, gate_, std::size_t{rows} * c.ffn_size, stream_);
   ProjectGgml(w.gffn_down, gate_, hidden_, rows, stream_);
   norm.add_gain = w.post_ffn_norm;
@@ -355,9 +352,14 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
   if (tap == c.target_layers.end())
     return;
   const auto part = static_cast<std::size_t>(tap - c.target_layers.begin());
-  QuantizeActivationRows(x_, draft_act_, rows, c.hidden_size, stream_);
-  Project({{draft_->fuse[part], part == 0 ? fused_ : fused_part_}}, draft_act_,
-          rows, stream_);
+  if (c.is_gguf) {
+    ProjectGgml({{draft_->gfuse[part], part == 0 ? fused_ : fused_part_}}, x_,
+                rows, stream_);
+  } else {
+    QuantizeActivationRows(x_, draft_act_, rows, c.hidden_size, stream_);
+    Project({{draft_->fuse[part], part == 0 ? fused_ : fused_part_}},
+            draft_act_, rows, stream_);
+  }
   if (part != 0)
     AddRows(fused_, fused_part_, std::size_t{rows} * c.hidden_size, stream_);
   if (part + 1 != c.target_layers.size())
@@ -370,7 +372,8 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                    .eps = c.rms_eps,
                    .out = draft_act_,
                    .rows = rows,
-                   .cols = c.hidden_size},
+                   .cols = c.hidden_size,
+                   .out_float = c.is_gguf ? hidden_ : nullptr},
                   stream_);
   const std::size_t kv_dim = c.KvDim();
   const std::size_t buf_width = std::max<std::size_t>(c.hidden_size, kv_dim);
@@ -393,7 +396,8 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
                         .q_gain = nullptr,
                         .k_gain = w.k_norm,
                         .turns = draft_->turns,
-                        .int4_kv = false},
+                        .int4_kv = false,
+                        .interleaved_rope = c.interleaved_rope},
                        stream_);
       row += run.rows;
     }
@@ -407,14 +411,24 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
       float* const v0 = fused_ + std::size_t{rows} * kv_dim;
       float* const k1 = fused_part_;
       float* const v1 = fused_part_ + std::size_t{rows} * kv_dim;
-      Project({{w0.k, k0}, {w0.v, v0}, {w1.k, k1}, {w1.v, v1}}, draft_act_,
-              rows, stream_);
+      if (c.is_gguf) {
+        ProjectGgml({{w0.gk, k0}, {w0.gv, v0}, {w1.gk, k1}, {w1.gv, v1}},
+                    hidden_, rows, stream_);
+      } else {
+        Project({{w0.k, k0}, {w0.v, v0}, {w1.k, k1}, {w1.v, v1}}, draft_act_,
+                rows, stream_);
+      }
       prepare_draft(i, k0, v0);
       prepare_draft(i + 1, k1, v1);
       i += 2;
     } else {
       const DraftLayer& w = draft_->layers[i];
-      Project({{w.k, fused_}, {w.v, fused_part_}}, draft_act_, rows, stream_);
+      if (c.is_gguf) {
+        ProjectGgml({{w.gk, fused_}, {w.gv, fused_part_}}, hidden_, rows,
+                    stream_);
+      } else {
+        Project({{w.k, fused_}, {w.v, fused_part_}}, draft_act_, rows, stream_);
+      }
       prepare_draft(i, fused_, fused_part_);
       ++i;
     }

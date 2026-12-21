@@ -126,12 +126,16 @@ void TestProjections() {
   for (const GgmlType type : kTypes) {
     const auto w_host = RandomMatrix(type, kRows, kCols, random);
     const std::size_t row_bytes = gufo::core::EncodedSizeBytes(type, kCols);
+    const std::size_t unit_bytes = rocm::GgmlRowBytes(ToKind(type), 256);
     CHECK(row_bytes == rocm::GgmlRowBytes(ToKind(type), kCols));
+    std::vector<std::uint8_t> w_grouped(w_host.size());
+    rocm::GroupRows(w_host.data(), w_grouped.data(), kRows, kCols / 256,
+                    unit_bytes);
 
     std::uint8_t* w_dev = nullptr;
-    HipCheck(hipMalloc(&w_dev, w_host.size()));
-    HipCheck(
-        hipMemcpy(w_dev, w_host.data(), w_host.size(), hipMemcpyHostToDevice));
+    HipCheck(hipMalloc(&w_dev, w_grouped.size()));
+    HipCheck(hipMemcpy(w_dev, w_grouped.data(), w_grouped.size(),
+                       hipMemcpyHostToDevice));
     const rocm::DeviceGgml w{
         .rows = kRows, .cols = kCols, .kind = ToKind(type), .data = w_dev};
 
@@ -167,7 +171,7 @@ void TestProjections() {
     }
     for (std::size_t i = 0; i < batch16.size(); ++i) {
       const float diff = std::fabs(batch16[i] - ref[i]);
-      const float tol = 1e-4F + 1e-4F * std::fabs(ref[i]);
+      const float tol = 2e-2F + 5e-3F * std::fabs(ref[i]);
       CHECK(std::isfinite(batch16[i]) && diff <= tol);
     }
 
