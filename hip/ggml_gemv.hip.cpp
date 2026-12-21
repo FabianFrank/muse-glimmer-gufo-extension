@@ -4,6 +4,7 @@
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "hip/device.hip.hpp"
 #include "hip/layers.hpp"
@@ -499,10 +500,466 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+using v4i = int __attribute__((ext_vector_type(4)));
+using v8i = int __attribute__((ext_vector_type(8)));
+
+/// Per-32-element symmetric INT8 (Q8_1) activation buffers, quantized once per
+/// ProjectGgml call so every M-block reuses the same quantized activations.
+struct Q8Activations {
+  std::uint32_t* codes{nullptr};  ///< [rows][cols / 4] (8 uint32 per 32 elems)
+  float* scales{nullptr};         ///< [rows][cols / 32]
+  float* sums{nullptr};           ///< [rows][cols / 32]
+};
+
+struct Q8Scratch {
+  void* ptr{nullptr};
+  std::size_t capacity_elems{0};
+  Q8Activations view{};
+};
+
+Q8Activations PrepareQ8Scratch(hipStream_t stream, std::uint32_t rows,
+                               std::uint32_t cols) {
+  static std::mutex mu;
+  static std::unordered_map<hipStream_t, Q8Scratch> by_stream;
+  const std::size_t needed = std::size_t{rows} * cols;
+  std::lock_guard<std::mutex> lock(mu);
+  Q8Scratch& s = by_stream[stream];
+  if (needed > s.capacity_elems) {
+    if (s.ptr != nullptr) {
+      (void)hipStreamSynchronize(stream);
+      (void)hipFree(s.ptr);
+      s.ptr = nullptr;
+    }
+    const std::size_t cap = std::max(needed, std::size_t{16} * 19968);
+    const std::size_t codes_bytes = (cap + 255) / 256 * 256;
+    const std::size_t meta_bytes =
+        ((cap / 32) * sizeof(float) + 255) / 256 * 256;
+    if (hipMalloc(&s.ptr, codes_bytes + 2 * meta_bytes) != hipSuccess)
+      throw std::runtime_error(
+          "muse_glimmer: no device memory for Q8_1 scratch");
+    s.capacity_elems = cap;
+    auto* base = static_cast<std::uint8_t*>(s.ptr);
+    s.view.codes = reinterpret_cast<std::uint32_t*>(base);
+    s.view.scales = reinterpret_cast<float*>(base + codes_bytes);
+    s.view.sums = reinterpret_cast<float*>(base + codes_bytes + meta_bytes);
+  }
+  return s.view;
+}
+
+/// One block per (row, 256-col group); 8 waves of 32 lanes each quantize one
+/// 32-element sub-block to symmetric INT8 (Q8_1).
+__global__ void __launch_bounds__(kThreads)
+    QuantizeQ8_1Kernel(const float* __restrict__ x, Q8Activations out,
+                       std::uint32_t cols) {
+  const std::uint32_t groups = cols / kGroup;
+  const std::uint32_t row = blockIdx.x / groups;
+  const std::uint32_t g = blockIdx.x % groups;
+  const std::uint32_t wave = threadIdx.x / kLanes;
+  const std::uint32_t lane = threadIdx.x % kLanes;
+  const std::size_t sb_idx =
+      std::size_t{row} * (cols / 32) + std::size_t{g} * 8 + wave;
+  const float v = x[sb_idx * 32 + lane];
+  const float top = WaveMax(fabsf(v));
+  const float scale = top * (1.0F / 127.0F);
+  const float inv = top > 0.0F ? (127.0F / top) : 0.0F;
+  const int q = static_cast<int>(fminf(fmaxf(rintf(v * inv), -127.0F), 127.0F));
+  const std::uint32_t b0 = static_cast<std::uint32_t>(q) & 0xFFU;
+  const std::uint32_t b1 = __shfl_xor(b0, 1, 32);
+  const std::uint32_t b2 = __shfl_xor(b0, 2, 32);
+  const std::uint32_t b3 = __shfl_xor(b1, 2, 32);
+  if ((lane & 3U) == 0U) {
+    out.codes[sb_idx * 8 + (lane >> 2U)] =
+        b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+  }
+  int qsum = q;
+#pragma unroll
+  for (int step = 16; step > 0; step >>= 1)
+    qsum += __shfl_xor(qsum, step, 32);
+  if (lane == 0) {
+    out.scales[sb_idx] = scale;
+    out.sums[sb_idx] = scale * static_cast<float>(qsum);
+  }
+}
+
+/// Fast INT8-WMMA small-batch kernel (1..16 rows) for Q4_K and Q5_K.
+/// Software-pipelines 16-byte-aligned uint4 block loads directly into VGPRs
+/// (no weight LDS staging, matching packed_gemv.hip.cpp) so DRAM latency hides
+/// behind integer matrix-core WMMA.
+template<bool kQ5K>
+__global__ void __launch_bounds__(kThreads)
+    GemvQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
+                       std::uint32_t rows) {
+  constexpr std::uint32_t kTile = 16;
+  constexpr std::size_t kUnit = kQ5K ? 176 : 144;
+  constexpr std::uint32_t kBlockVecs = kUnit / 16;  // 9 (Q4_K) or 11 (Q5_K)
+  __shared__ std::uint32_t s_xq[2][kTile][8][9];
+  __shared__ float s_xs[2][kTile][8];
+  __shared__ float s_xsum[2][kTile][8];
+  __shared__ float2 s_sm[kWaves][kTile][8];
+
+  const std::uint32_t groups = cols / kGroup;
+  const std::uint32_t sbs_per_row = cols / 32;
+  const GgmlGroup grp = FindGgmlGroup(parts, blockIdx.x, groups, kUnit);
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid / kLanes;
+  const std::uint32_t lane = tid % kLanes;
+  const std::uint32_t sub = lane % kTile;
+  const std::uint32_t half = lane / kTile;
+  const std::uint32_t w_base = wave * kTile;
+  const std::uint32_t w_local = w_base + sub;
+  const bool live = w_local < grp.tall;
+  const auto* const w_vecs = reinterpret_cast<const uint4*>(grp.base) +
+                             std::size_t{live ? w_local : 0} * kBlockVecs;
+
+  // Cooperative Q8_1 load coordinates: 256 threads load 16 rows x 8 sub-blocks
+  // (each thread owns 1 row x 1/2 sub-block = 4 uint32s = 16 bytes).
+  const std::uint32_t x_r = tid / 16;         // 0..15
+  const std::uint32_t x_sb = (tid % 16) / 2;  // 0..7
+  const std::uint32_t x_h = tid & 1U;         // 0 or 1
+
+  if (x_r >= rows) {
+    for (int st = 0; st < 2; ++st) {
+      s_xq[st][x_r][x_sb][x_h * 4 + 0] = 0;
+      s_xq[st][x_r][x_sb][x_h * 4 + 1] = 0;
+      s_xq[st][x_r][x_sb][x_h * 4 + 2] = 0;
+      s_xq[st][x_r][x_sb][x_h * 4 + 3] = 0;
+      if (x_h == 0) {
+        s_xs[st][x_r][x_sb] = 0.0F;
+        s_xsum[st][x_r][x_sb] = 0.0F;
+      }
+    }
+  }
+
+  uint4 x_next = make_uint4(0, 0, 0, 0);
+  float xs_next = 0.0F;
+  float xsum_next = 0.0F;
+  const auto fetch_x = [&](std::uint32_t g) {
+    if (x_r < rows) {
+      const std::size_t sb_idx =
+          std::size_t{x_r} * sbs_per_row + std::size_t{g} * 8 + x_sb;
+      x_next = *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + x_h * 4);
+      if (x_h == 0) {
+        xs_next = xq.scales[sb_idx];
+        xsum_next = xq.sums[sb_idx];
+      }
+    }
+  };
+  const auto commit_x = [&](std::uint32_t g) {
+    const std::uint32_t st = g & 1U;
+    if (x_r < rows) {
+      s_xq[st][x_r][x_sb][x_h * 4 + 0] = x_next.x;
+      s_xq[st][x_r][x_sb][x_h * 4 + 1] = x_next.y;
+      s_xq[st][x_r][x_sb][x_h * 4 + 2] = x_next.z;
+      s_xq[st][x_r][x_sb][x_h * 4 + 3] = x_next.w;
+      if (x_h == 0) {
+        s_xs[st][x_r][x_sb] = xs_next;
+        s_xsum[st][x_r][x_sb] = xsum_next;
+      }
+    }
+  };
+
+  uint4 blk_next[kBlockVecs];
+  const auto fetch_blk = [&](std::uint32_t g) {
+    const std::size_t base = std::size_t{g} * grp.tall * kBlockVecs;
+#pragma unroll
+    for (std::uint32_t v = 0; v < kBlockVecs; ++v)
+      blk_next[v] = live ? w_vecs[base + v] : make_uint4(0, 0, 0, 0);
+  };
+
+  float total[8] = {};
+  fetch_x(0);
+  fetch_blk(0);
+  commit_x(0);
+  if (groups > 1)
+    fetch_x(1);
+
+  for (std::uint32_t g = 0; g < groups; ++g) {
+    uint4 now[kBlockVecs];
+#pragma unroll
+    for (std::uint32_t v = 0; v < kBlockVecs; ++v)
+      now[v] = blk_next[v];
+    if (g + 1 < groups)
+      fetch_blk(g + 1);
+    __syncthreads();
+    if (g + 1 < groups)
+      commit_x(g + 1);
+    if (g + 2 < groups)
+      fetch_x(g + 2);
+
+    // Decode this wave's 16 rows' (d * sc, -dmin * m) into wave-local LDS.
+    if (half == 0) {
+      std::uint8_t hdr[16];
+      __builtin_memcpy(hdr, &now[0], 16);
+      const float d = live ? Half(Load16(hdr)) : 0.0F;
+      const float dmin = live ? Half(Load16(hdr + 2)) : 0.0F;
+#pragma unroll
+      for (std::uint32_t s = 0; s < 8; ++s) {
+        float sc, m;
+        ScaleMin(hdr + 4, s, &sc, &m);
+        s_sm[wave][sub][s] = make_float2(d * sc, -dmin * m);
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_sched_barrier(0);
+
+    const std::uint32_t st = g & 1U;
+    constexpr std::uint32_t kQsVec = kQ5K ? 3 : 1;
+    const uint4 qh0 = kQ5K ? now[1] : make_uint4(0, 0, 0, 0);
+    const uint4 qh1 = kQ5K ? now[2] : make_uint4(0, 0, 0, 0);
+
+#pragma unroll
+    for (std::uint32_t grp64 = 0; grp64 < 4; ++grp64) {
+      const uint4 qw0 = now[kQsVec + grp64 * 2];
+      const uint4 qw1 = now[kQsVec + grp64 * 2 + 1];
+#pragma unroll
+      for (std::uint32_t qh_half = 0; qh_half < 2; ++qh_half) {
+        const std::uint32_t sb = grp64 * 2 + qh_half;
+        const std::uint32_t sh = qh_half * 4;
+        std::uint32_t a0x = (qw0.x >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a0y = (qw0.y >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a0z = (qw0.z >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a0w = (qw0.w >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a1x = (qw1.x >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a1y = (qw1.y >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a1z = (qw1.z >> sh) & 0x0F0F0F0FU;
+        std::uint32_t a1w = (qw1.w >> sh) & 0x0F0F0F0FU;
+        if constexpr (kQ5K) {
+          a0x |= ((qh0.x >> sb) & 0x01010101U) << 4U;
+          a0y |= ((qh0.y >> sb) & 0x01010101U) << 4U;
+          a0z |= ((qh0.z >> sb) & 0x01010101U) << 4U;
+          a0w |= ((qh0.w >> sb) & 0x01010101U) << 4U;
+          a1x |= ((qh1.x >> sb) & 0x01010101U) << 4U;
+          a1y |= ((qh1.y >> sb) & 0x01010101U) << 4U;
+          a1z |= ((qh1.z >> sb) & 0x01010101U) << 4U;
+          a1w |= ((qh1.w >> sb) & 0x01010101U) << 4U;
+        }
+        const std::uint32_t* const xb = s_xq[st][sub][sb];
+        const v4i b0{int(xb[0]), int(xb[1]), int(xb[2]), int(xb[3])};
+        const v4i b1{int(xb[4]), int(xb[5]), int(xb[6]), int(xb[7])};
+        v8i sum{0, 0, 0, 0, 0, 0, 0, 0};
+        sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+            false, v4i{int(a0x), int(a0y), int(a0z), int(a0w)}, true, b0, sum,
+            false);
+        sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+            false, v4i{int(a1x), int(a1y), int(a1z), int(a1w)}, true, b1, sum,
+            false);
+        const float xs = s_xs[st][sub][sb];
+        const float xsum = s_xsum[st][sub][sb];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float2 sm = s_sm[wave][2 * i + half][sb];
+          total[i] = fmaf(static_cast<float>(sum[i]) * xs, sm.x,
+                          fmaf(xsum, sm.y, total[i]));
+        }
+      }
+    }
+  }
+
+  if (sub < rows) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t r = w_base + 2 * i + half;
+      if (r < grp.tall)
+        grp.y[std::size_t{sub} * grp.m + grp.first_row + r] = total[i];
+    }
+  }
+}
+
+/// Fast double-buffered INT8-WMMA prefill GEMM (128x128 tiles) for Q4_K / Q5_K.
+/// Overlaps global memory loads of sub-block s + 1 with integer WMMA of
+/// sub-block s (1 __syncthreads() per 32-col sub-block).
+template<bool kQ5K>
+__global__ void __launch_bounds__(kThreads)
+    GemmQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
+                       std::uint32_t rows) {
+  constexpr std::uint32_t kBm = kRowGroup;  // 128
+  constexpr std::uint32_t kBn = 128;
+  constexpr std::size_t kUnit = kQ5K ? 176 : 144;
+  __shared__ std::uint32_t s_wq[2][kBm][9];
+  __shared__ std::uint32_t s_xq[2][kBn][9];
+  __shared__ float2 s_wsm[2][kBm];
+  __shared__ float s_xs[2][kBn];
+  __shared__ float s_xsum[2][kBn];
+
+  const std::uint32_t groups = cols / kGroup;
+  const std::uint32_t total_sbs = cols / 32;
+  const GgmlGroup grp = FindGgmlGroup(parts, blockIdx.x, groups, kUnit);
+  const std::uint32_t n0 = blockIdx.y * kBn;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid / kLanes;
+  const std::uint32_t lane = tid % kLanes;
+  const std::uint32_t wm = wave / 2;  // 0..3 -> 32 M rows (2 tiles)
+  const std::uint32_t wn = wave % 2;  // 0..1 -> 64 N tokens (4 tiles)
+  const std::uint32_t sub = lane % 16;
+  const std::uint32_t half = lane / 16;
+
+  const std::uint32_t lr = tid / 2;    // 0..127
+  const std::uint32_t h16 = tid & 1U;  // 0 or 1 (16 bytes each)
+  constexpr std::uint32_t kQsOff = kQ5K ? 48 : 16;
+
+  std::uint32_t wa_next[4];
+  uint4 xq_next;
+  float2 wsm_next;
+  float xs_next = 0.0F;
+  float xsum_next = 0.0F;
+
+  const auto fetch = [&](std::uint32_t step) {
+    const std::uint32_t g = step >> 3U;
+    const std::uint32_t sb = step & 7U;
+    const std::uint32_t grp64 = sb >> 1U;
+    const std::uint32_t sh = (sb & 1U) * 4;
+    const std::uint8_t* const g_base =
+        grp.base + std::size_t{g} * grp.tall * kUnit;
+    if (tid < grp.tall) {
+      const std::uint8_t* const wb = g_base + std::size_t{tid} * kUnit;
+      const float d = Half(Load16(wb));
+      const float dmin = Half(Load16(wb + 2));
+      float sc, m;
+      ScaleMin(wb + 4, sb, &sc, &m);
+      wsm_next = make_float2(d * sc, -dmin * m);
+    } else if (tid < kBm) {
+      wsm_next = make_float2(0.0F, 0.0F);
+    }
+    if (lr < grp.tall) {
+      const std::uint8_t* const wb = g_base + std::size_t{lr} * kUnit;
+      uint4 qw;
+      __builtin_memcpy(&qw, wb + kQsOff + grp64 * 32 + h16 * 16, 16);
+      wa_next[0] = (qw.x >> sh) & 0x0F0F0F0FU;
+      wa_next[1] = (qw.y >> sh) & 0x0F0F0F0FU;
+      wa_next[2] = (qw.z >> sh) & 0x0F0F0F0FU;
+      wa_next[3] = (qw.w >> sh) & 0x0F0F0F0FU;
+      if constexpr (kQ5K) {
+        uint4 qh;
+        __builtin_memcpy(&qh, wb + 16 + h16 * 16, 16);
+        wa_next[0] |= ((qh.x >> sb) & 0x01010101U) << 4U;
+        wa_next[1] |= ((qh.y >> sb) & 0x01010101U) << 4U;
+        wa_next[2] |= ((qh.z >> sb) & 0x01010101U) << 4U;
+        wa_next[3] |= ((qh.w >> sb) & 0x01010101U) << 4U;
+      }
+    } else {
+      wa_next[0] = wa_next[1] = wa_next[2] = wa_next[3] = 0;
+    }
+    const std::uint32_t n = n0 + lr;
+    if (n < rows) {
+      const std::size_t sb_idx = std::size_t{n} * total_sbs + step;
+      xq_next =
+          *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + h16 * 4);
+      if (h16 == 0) {
+        xs_next = xq.scales[sb_idx];
+        xsum_next = xq.sums[sb_idx];
+      }
+    } else {
+      xq_next = make_uint4(0, 0, 0, 0);
+      xs_next = 0.0F;
+      xsum_next = 0.0F;
+    }
+  };
+  const auto commit = [&](std::uint32_t step) {
+    const std::uint32_t st = step & 1U;
+    if (tid < kBm)
+      s_wsm[st][tid] = wsm_next;
+    s_wq[st][lr][h16 * 4 + 0] = wa_next[0];
+    s_wq[st][lr][h16 * 4 + 1] = wa_next[1];
+    s_wq[st][lr][h16 * 4 + 2] = wa_next[2];
+    s_wq[st][lr][h16 * 4 + 3] = wa_next[3];
+    s_xq[st][lr][h16 * 4 + 0] = xq_next.x;
+    s_xq[st][lr][h16 * 4 + 1] = xq_next.y;
+    s_xq[st][lr][h16 * 4 + 2] = xq_next.z;
+    s_xq[st][lr][h16 * 4 + 3] = xq_next.w;
+    if (h16 == 0) {
+      s_xs[st][lr] = xs_next;
+      s_xsum[st][lr] = xsum_next;
+    }
+  };
+
+  float acc[2][4][8] = {};
+  fetch(0);
+  commit(0);
+  if (total_sbs > 1)
+    fetch(1);
+
+  for (std::uint32_t step = 0; step < total_sbs; ++step) {
+    __syncthreads();
+    if (step + 1 < total_sbs)
+      commit(step + 1);
+    if (step + 2 < total_sbs)
+      fetch(step + 2);
+    __builtin_amdgcn_sched_barrier(0);
+
+    const std::uint32_t st = step & 1U;
+    const std::uint32_t* const wa0 = s_wq[st][wm * 32 + sub];
+    const std::uint32_t* const wa1 = s_wq[st][wm * 32 + 16 + sub];
+    const v4i a0_0{int(wa0[0]), int(wa0[1]), int(wa0[2]), int(wa0[3])};
+    const v4i a0_1{int(wa0[4]), int(wa0[5]), int(wa0[6]), int(wa0[7])};
+    const v4i a1_0{int(wa1[0]), int(wa1[1]), int(wa1[2]), int(wa1[3])};
+    const v4i a1_1{int(wa1[4]), int(wa1[5]), int(wa1[6]), int(wa1[7])};
+#pragma unroll
+    for (std::uint32_t j = 0; j < 4; ++j) {
+      const std::uint32_t xr = wn * 64 + j * 16 + sub;
+      const std::uint32_t* const xb = s_xq[st][xr];
+      const v4i b0{int(xb[0]), int(xb[1]), int(xb[2]), int(xb[3])};
+      const v4i b1{int(xb[4]), int(xb[5]), int(xb[6]), int(xb[7])};
+      v8i s0{0, 0, 0, 0, 0, 0, 0, 0};
+      v8i s1{0, 0, 0, 0, 0, 0, 0, 0};
+      s0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a0_0, true, b0, s0,
+                                                      false);
+      s0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a0_1, true, b1, s0,
+                                                      false);
+      s1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a1_0, true, b0, s1,
+                                                      false);
+      s1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a1_1, true, b1, s1,
+                                                      false);
+      const float xs = s_xs[st][xr];
+      const float xsum = s_xsum[st][xr];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float2 sm0 = s_wsm[st][wm * 32 + 2 * i + half];
+        const float2 sm1 = s_wsm[st][wm * 32 + 16 + 2 * i + half];
+        acc[0][j][i] = fmaf(static_cast<float>(s0[i]) * xs, sm0.x,
+                            fmaf(xsum, sm0.y, acc[0][j][i]));
+        acc[1][j][i] = fmaf(static_cast<float>(s1[i]) * xs, sm1.x,
+                            fmaf(xsum, sm1.y, acc[1][j][i]));
+      }
+    }
+  }
+
+#pragma unroll
+  for (std::uint32_t j = 0; j < 4; ++j) {
+    const std::uint32_t n = n0 + wn * 64 + j * 16 + sub;
+    if (n < rows) {
+#pragma unroll
+      for (std::uint32_t mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          const std::uint32_t r = wm * 32 + mi * 16 + 2 * i + half;
+          if (r < grp.tall)
+            grp.y[std::size_t{n} * grp.m + grp.first_row + r] = acc[mi][j][i];
+        }
+      }
+    }
+  }
+}
+
 template<GgmlKind K>
 void RunParts(const GgmlParts& parts, std::uint32_t total_blocks,
               const float* x, std::uint32_t cols, std::uint32_t rows,
               hipStream_t stream) {
+  if constexpr (K == GgmlKind::kQ4_K || K == GgmlKind::kQ5_K) {
+    constexpr bool kQ5K = (K == GgmlKind::kQ5_K);
+    const Q8Activations xq = PrepareQ8Scratch(stream, rows, cols);
+    QuantizeQ8_1Kernel<<<rows*(cols / kGroup), kThreads, 0, stream>>>(x, xq,
+                                                                      cols);
+    if (rows <= kMaxGemvRows) {
+      GemvQ45KInt8Kernel<kQ5K>
+          <<<total_blocks, kThreads, 0, stream>>>(parts, xq, cols, rows);
+    } else {
+      const dim3 grid(total_blocks, (rows + 127) / 128);
+      GemmQ45KInt8Kernel<kQ5K>
+          <<<grid, kThreads, 0, stream>>>(parts, xq, cols, rows);
+    }
+    CheckLaunch("ProjectGgml");
+    return;
+  }
   const std::size_t unit_bytes = GgmlRowBytes(K, kGroup);
   if (rows <= kMaxGemvRows) {
     GemvWmmaKernel<K><<<total_blocks, kThreads, 0, stream>>>(parts, unit_bytes,

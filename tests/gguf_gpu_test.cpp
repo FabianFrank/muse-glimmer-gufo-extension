@@ -139,7 +139,24 @@ void TestProjections() {
     const rocm::DeviceGgml w{
         .rows = kRows, .cols = kCols, .kind = ToKind(type), .data = w_dev};
 
-    // CPU reference.
+    // CPU reference (per-32-element Q8_1 activations for Q4_K/Q5_K, exact FP32
+    // otherwise).
+    const bool q8_act = (type == GgmlType::kQ4_K || type == GgmlType::kQ5_K);
+    std::vector<float> x_ref = x_host;
+    if (q8_act) {
+      for (std::size_t off = 0; off < x_ref.size(); off += 32) {
+        float top = 0.0F;
+        for (std::size_t k = 0; k < 32; ++k)
+          top = std::max(top, std::fabs(x_ref[off + k]));
+        const float scale = top / 127.0F;
+        const float inv = top > 0.0F ? 127.0F / top : 0.0F;
+        for (std::size_t k = 0; k < 32; ++k) {
+          x_ref[off + k] = std::clamp(std::nearbyint(x_ref[off + k] * inv),
+                                      -127.0F, 127.0F) *
+                           scale;
+        }
+      }
+    }
     std::vector<float> ref(std::size_t{kPrefill} * kRows);
     std::vector<float> decoded(kCols);
     for (std::uint32_t r = 0; r < kRows; ++r) {
@@ -148,7 +165,7 @@ void TestProjections() {
       for (std::uint32_t t = 0; t < kPrefill; ++t) {
         double sum = 0.0;
         for (std::uint32_t c = 0; c < kCols; ++c)
-          sum += double{decoded[c]} * x_host[std::size_t{t} * kCols + c];
+          sum += double{decoded[c]} * x_ref[std::size_t{t} * kCols + c];
         ref[std::size_t{t} * kRows + r] = static_cast<float>(sum);
       }
     }
@@ -169,13 +186,21 @@ void TestProjections() {
     for (std::uint32_t r = 0; r < kRows; ++r) {
       CHECK(std::memcmp(&single[r], &batch16[r], sizeof(float)) == 0);
     }
+    const float abs_tol = q8_act ? 1e-3F : 2e-2F;
+    const float rel_tol = q8_act ? 1e-3F : 5e-3F;
     for (std::size_t i = 0; i < batch16.size(); ++i) {
       const float diff = std::fabs(batch16[i] - ref[i]);
-      const float tol = 2e-2F + 5e-3F * std::fabs(ref[i]);
-      CHECK(std::isfinite(batch16[i]) && diff <= tol);
+      const float tol = abs_tol + rel_tol * std::fabs(ref[i]);
+      if (!std::isfinite(batch16[i]) || diff > tol) {
+        std::fprintf(stderr,
+                     "batch16 type=%s i=%zu got=%g ref=%g diff=%g tol=%g\n",
+                     std::string(gufo::core::ToString(type)).c_str(), i,
+                     batch16[i], ref[i], diff, tol);
+        CHECK(false);
+      }
     }
 
-    // Prefill (> kMaxGemvRows) uses FP16 WMMA tiles.
+    // Prefill (> kMaxGemvRows) uses WMMA tiles.
     std::vector<float> full(std::size_t{kPrefill} * kRows);
     rocm::ProjectGgml(w, x_dev, y_dev, kPrefill, stream);
     HipCheck(hipStreamSynchronize(stream));
@@ -184,7 +209,7 @@ void TestProjections() {
 
     for (std::size_t i = 0; i < full.size(); ++i) {
       const float diff = std::fabs(full[i] - ref[i]);
-      const float tol = 2e-2F + 5e-3F * std::fabs(ref[i]);
+      const float tol = abs_tol + rel_tol * std::fabs(ref[i]);
       if (!std::isfinite(full[i]) || diff > tol) {
         std::fprintf(stderr, "type=%s i=%zu full=%g ref=%g diff=%g tol=%g\n",
                      std::string(gufo::core::ToString(type)).c_str(), i,
