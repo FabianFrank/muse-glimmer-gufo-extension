@@ -139,9 +139,10 @@ void TestProjections() {
     const rocm::DeviceGgml w{
         .rows = kRows, .cols = kCols, .kind = ToKind(type), .data = w_dev};
 
-    // CPU reference (per-32-element Q8_1 activations for Q4_K/Q5_K, exact FP32
-    // otherwise).
-    const bool q8_act = (type == GgmlType::kQ4_K || type == GgmlType::kQ5_K);
+    // CPU reference (per-32-element Q8_1 activations for INT8-WMMA formats,
+    // exact FP32 otherwise).
+    const bool q8_act = (type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
+                         type == GgmlType::kIQ3_S || type == GgmlType::kQ6_K);
     std::vector<float> x_ref = x_host;
     if (q8_act) {
       for (std::size_t off = 0; off < x_ref.size(); off += 32) {
