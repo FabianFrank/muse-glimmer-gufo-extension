@@ -13,6 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace gufo::core {
+class GgufReader;
+}
+
 namespace gufo::models::muse_glimmer {
 
 using TokenId = std::uint32_t;
@@ -27,6 +31,10 @@ public:
       const std::filesystem::path& directory, std::string* error);
   [[nodiscard]] static std::unique_ptr<Tokenizer> Parse(std::string_view json,
                                                         std::string* error);
+  /// The same tokenizer from a GGUF file's `tokenizer.ggml.*` keys: the
+  /// "inkling2" pre-tokenizer and 2,048 control tokens at the end.
+  [[nodiscard]] static std::unique_ptr<Tokenizer> FromGguf(
+      const core::GgufReader& reader, std::string* error);
 
   /// With `parse_special`, the spellings of special tokens in `text` become
   /// those tokens; otherwise everything is text.

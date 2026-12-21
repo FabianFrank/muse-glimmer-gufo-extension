@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/json.hpp>
 #include <iterator>
 #include <queue>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 #include "pretokenizer.hpp"
 
@@ -160,6 +162,82 @@ std::unique_ptr<Tokenizer> Tokenizer::Parse(std::string_view text,
   } catch (const std::exception& exception) {
     if (error != nullptr)
       *error = std::string("tokenizer.json: ") + exception.what();
+    return nullptr;
+  }
+}
+
+std::unique_ptr<Tokenizer> Tokenizer::FromGguf(const core::GgufReader& reader,
+                                               std::string* error) {
+  try {
+    if (reader.GetMetadataString("tokenizer.ggml.model") != "gpt2" ||
+        reader.GetMetadataString("tokenizer.ggml.pre") != "inkling2")
+      throw std::runtime_error("unsupported tokenizer model or pre-tokenizer");
+    const auto tokens = reader.GetMetadataStringArray("tokenizer.ggml.tokens");
+    const auto merges = reader.GetMetadataStringArray("tokenizer.ggml.merges");
+    std::vector<std::int64_t> types;
+    if (const auto* meta = reader.FindMetadata("tokenizer.ggml.token_type")) {
+      if (const auto* signeds =
+              std::get_if<std::vector<std::int64_t>>(&meta->value)) {
+        types = *signeds;
+      } else if (const auto* unsigneds =
+                     std::get_if<std::vector<std::uint64_t>>(&meta->value)) {
+        types.assign(unsigneds->begin(), unsigneds->end());
+      }
+    }
+    if (tokens.empty() || types.size() != tokens.size() || merges.empty())
+      throw std::runtime_error("missing tokens, token types or merges");
+    std::unique_ptr<Tokenizer> out(new Tokenizer);
+    out->bytes_.resize(tokens.size());
+    out->byte_tokens_.fill(kNone);
+    out->tokens_.reserve(tokens.size());
+    for (std::size_t id = 0; id < tokens.size(); ++id) {
+      const auto token = static_cast<TokenId>(id);
+      if (types[id] == 3) {  // control
+        std::string spelling(tokens[id]);
+        if (!spelling.starts_with(kOpen) || !spelling.ends_with(kClose) ||
+            spelling.size() <= 4 ||
+            spelling.find(kOpen, 1) != std::string::npos ||
+            spelling.find(kClose) != spelling.size() - 2)
+          throw std::runtime_error("unsupported control token " + spelling);
+        out->bytes_[id] = spelling;
+        out->special_.emplace(std::move(spelling), token);
+      } else if (types[id] == 1) {  // normal
+        out->bytes_[id] = Unspell(tokens[id]);
+        const std::string& bytes = out->bytes_[id];
+        if (bytes.empty())
+          throw std::runtime_error("empty token");
+        if (bytes.size() == 1)
+          out->byte_tokens_[static_cast<unsigned char>(bytes[0])] = token;
+        out->tokens_.emplace(bytes, token);
+      } else {
+        throw std::runtime_error("unsupported token type");
+      }
+    }
+    if (std::ranges::find(out->byte_tokens_, kNone) != out->byte_tokens_.end())
+      throw std::runtime_error("a single-byte token is missing");
+    out->merges_.reserve(merges.size());
+    std::uint32_t rank = 0;
+    for (const std::string_view merge : merges) {
+      const std::size_t space = merge.find(' ');
+      if (space == std::string_view::npos || space == 0 ||
+          space + 1 == merge.size() ||
+          merge.find(' ', space + 1) != std::string_view::npos)
+        throw std::runtime_error("malformed merge");
+      const std::string left = Unspell(merge.substr(0, space));
+      const std::string right = Unspell(merge.substr(space + 1));
+      const auto a = out->tokens_.find(left);
+      const auto b = out->tokens_.find(right);
+      const auto joined = out->tokens_.find(left + right);
+      if (a == out->tokens_.end() || b == out->tokens_.end() ||
+          joined == out->tokens_.end())
+        throw std::runtime_error("a merge names an unknown token");
+      out->merges_.emplace(std::uint64_t{a->second} << 32U | b->second,
+                           Merge{rank++, joined->second});
+    }
+    return out;
+  } catch (const std::exception& exception) {
+    if (error != nullptr)
+      *error = std::string("gguf tokenizer: ") + exception.what();
     return nullptr;
   }
 }

@@ -118,6 +118,19 @@ __global__ void __launch_bounds__(kThreads) AddNormKernel(AddNormArgs a) {
       top = fmaxf(top, fabsf(value[n][i]));
     }
   }
+  if (a.out_float != nullptr) {
+    float* out = a.out_float + std::size_t{row} * a.cols;
+#pragma unroll
+    for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
+      const std::uint32_t g = wave + n * kWaves;
+      if (g < groups) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i)
+          out[column(g, i)] = value[n][i];
+      }
+    }
+    return;
+  }
   const float step = ActivationScale(BlockMax(top, scratch));
   if (threadIdx.x == 0)
     a.out.scale[row] = step;
@@ -166,6 +179,13 @@ __global__ void __launch_bounds__(kThreads)
                          out.codes + std::size_t{row} * (cols / 4),
                          out.sums + std::size_t{row} * groups);
   }
+}
+
+__global__ void SwiGluFloatKernel(const float* gate, const float* up,
+                                  float* out, std::size_t count) {
+  for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+       i < count; i += std::size_t{gridDim.x} * blockDim.x)
+    out[i] = SwiGlu(gate[i], up[i]);
 }
 
 __global__ void CapKernel(float* logits, std::size_t count, float multiplier,
@@ -217,15 +237,22 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
   const std::uint32_t position = a.first_position + row;
   const std::size_t tile = position / kKeyTile % a.cache.ring_tiles;
   const std::uint32_t slot = position % kKeyTile;
-  // Rotary pairs (l, l + 64) and (l + 32, l + 96).
-  float sine[2] = {0.0F, 0.0F};
-  float cosine[2] = {1.0F, 1.0F};
+  // Rotary pairs (l, l + 64) and (l + 32, l + 96), or with interleaved_rope
+  // components (2p, 2p + 1): lane l holds component l + 32 e, whose pair is p =
+  // (l + 32 e) / 2 and whose partner is on the neighboring lane.
+  float sine[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  float cosine[4] = {1.0F, 1.0F, 1.0F, 1.0F};
   if (a.turns != nullptr) {
+    const std::uint32_t angles = a.interleaved_rope ? 4 : 2;
 #pragma unroll
-    for (std::uint32_t e = 0; e < 2; ++e) {
-      const double turns = position * a.turns[lane + 32 * e];
-      sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
-                &cosine[e]);
+    for (std::uint32_t e = 0; e < 4; ++e) {
+      if (e < angles) {
+        const std::uint32_t pair =
+            a.interleaved_rope ? (lane + 32 * e) / 2 : lane + 32 * e;
+        const double turns = position * a.turns[pair];
+        sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
+                  &cosine[e]);
+      }
     }
   }
   for (std::uint32_t job = threadIdx.x / kLanes; job < heads + 2 * a.kv_heads;
@@ -258,12 +285,23 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
 #pragma unroll
       for (std::uint32_t e = 0; e < kQuarters; ++e)
         c[e] *= gain != nullptr ? scale * gain[lane + 32 * e] : scale;
+      if (a.interleaved_rope) {
+        if (a.turns != nullptr) {
 #pragma unroll
-      for (std::uint32_t e = 0; e < 2; ++e) {
-        const float low = c[e];
-        const float high = c[e + 2];
-        c[e] = low * cosine[e] - high * sine[e];
-        c[e + 2] = high * cosine[e] + low * sine[e];
+          for (std::uint32_t e = 0; e < kQuarters; ++e) {
+            const float other = __shfl_xor(c[e], 1, 32);
+            c[e] = (lane & 1U) == 0U ? c[e] * cosine[e] - other * sine[e]
+                                     : c[e] * cosine[e] + other * sine[e];
+          }
+        }
+      } else {
+#pragma unroll
+        for (std::uint32_t e = 0; e < 2; ++e) {
+          const float low = c[e];
+          const float high = c[e + 2];
+          c[e] = low * cosine[e] - high * sine[e];
+          c[e + 2] = high * cosine[e] + low * sine[e];
+        }
       }
     }
     if (query) {
@@ -352,6 +390,14 @@ void SwiGluQuantize(const float* gate, const float* up,
                     std::uint32_t cols, hipStream_t stream) {
   SwiGluKernel<<<rows, kThreads, 0, stream>>>(gate, up, out, cols);
   CheckLaunch("SwiGluQuantize");
+}
+
+void SwiGluFloat(const float* gate, const float* up, float* out,
+                 std::size_t count, hipStream_t stream) {
+  const std::size_t blocks = (count + kThreads - 1) / kThreads;
+  SwiGluFloatKernel<<<static_cast<std::uint32_t>(blocks < 4096 ? blocks : 4096),
+                      kThreads, 0, stream>>>(gate, up, out, count);
+  CheckLaunch("SwiGluFloat");
 }
 
 void CapLogits(float* logits, std::size_t count, float multiplier, float cap,

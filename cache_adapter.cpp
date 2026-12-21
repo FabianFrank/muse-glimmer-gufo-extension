@@ -159,9 +159,10 @@ CacheAdapter::CacheAdapter(std::shared_ptr<Engine> engine,
     throw std::invalid_argument("muse_glimmer: unsupported cache layout");
   components_ = {
       {.id = kGlobal,
-       .layout_version = 2,
+       // Without the trained rounding global layers hold binary16 values.
+       .layout_version = c.qat_rounding ? 2U : 3U,
        .kind = ComponentKind::kAppendRows,
-       .row_bytes = global * packed_row,
+       .row_bytes = global * (c.qat_rounding ? packed_row : row),
        .rows_per_chunk = kGlobalChunk},
       {.id = kSliding,
        .layout_version = 1,

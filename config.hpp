@@ -8,6 +8,10 @@
 #include <string_view>
 #include <vector>
 
+namespace gufo::core {
+class GgufReader;
+}
+
 namespace gufo::models::muse_glimmer {
 
 /// Weights of one scale and offset in the packed INT4 format.
@@ -33,6 +37,12 @@ struct Config {
   std::vector<std::uint8_t> sliding;  ///< Per layer: 1 sliding, 0 global.
   /// Per layer; zero on global layers, which have no position encoding.
   std::vector<float> rope_theta;
+  /// Rotary pairs are components (2i, 2i + 1) of a head instead of (i, i + 64):
+  /// the GGUF order. False for the INT4 directory.
+  bool interleaved_rope{false};
+  /// Meta's trained rounding applies: INT8 activations, INT4 global keys and
+  /// values. False for GGUF files, whose weights were not trained with it.
+  bool qat_rounding{true};
 
   [[nodiscard]] bool IsSliding(std::uint32_t layer) const noexcept {
     return sliding[layer] != 0;
@@ -50,6 +60,10 @@ struct Config {
                                                    std::string* error);
   [[nodiscard]] static std::optional<Config> FromDirectory(
       const std::filesystem::path& directory, std::string* error);
+  /// Reads the `muse-glimmer.*` keys of a GGUF file. Its norm gains hold the
+  /// implicit 1 and the query scale, so `qk_scale` is 1.
+  [[nodiscard]] static std::optional<Config> FromGguf(
+      const core::GgufReader& reader, std::string* error);
 };
 
 }  // namespace gufo::models::muse_glimmer

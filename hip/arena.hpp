@@ -13,10 +13,41 @@
 #include <thread>
 #include <vector>
 
+#include "hip/ggml_gemv.hpp"
 #include "hip/layers.hpp"
 #include "weights.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
+
+inline GgmlKind KindOf(core::GgmlType type) {
+  using core::GgmlType;
+  switch (type) {
+    case GgmlType::kF32:
+      return GgmlKind::kF32;
+    case GgmlType::kF16:
+      return GgmlKind::kF16;
+    case GgmlType::kBF16:
+      return GgmlKind::kBF16;
+    case GgmlType::kQ4_0:
+      return GgmlKind::kQ4_0;
+    case GgmlType::kQ8_0:
+      return GgmlKind::kQ8_0;
+    case GgmlType::kIQ4_NL:
+      return GgmlKind::kIQ4_NL;
+    case GgmlType::kIQ3_S:
+      return GgmlKind::kIQ3_S;
+    case GgmlType::kQ4_K:
+      return GgmlKind::kQ4_K;
+    case GgmlType::kQ5_K:
+      return GgmlKind::kQ5_K;
+    case GgmlType::kQ6_K:
+      return GgmlKind::kQ6_K;
+    case GgmlType::kIQ4_XS:
+      return GgmlKind::kIQ4_XS;
+    default:
+      throw std::runtime_error("weight upload: unsupported GGML type");
+  }
+}
 
 /// Lays arrays out back to back; with a null base it only measures.
 class Arena {
@@ -38,6 +69,14 @@ public:
         AddGrouped(m.scale, m.rows, m.cols / kGroupSize, 2));
     out.offset = static_cast<const std::uint16_t*>(
         AddGrouped(m.offset, m.rows, m.cols / kGroupSize, 2));
+    return out;
+  }
+  /// A GGUF matrix as the file has it.
+  DeviceGgml Add(const GgmlMatrix& m) {
+    DeviceGgml out{.rows = m.rows, .cols = m.cols, .kind = KindOf(m.type)};
+    if (GgmlRowBytes(out.kind, m.cols) != m.RowBytes())
+      throw std::runtime_error("weight upload: unexpected GGML row size");
+    out.data = static_cast<const std::uint8_t*>(Add(m.data, m.SizeBytes()));
     return out;
   }
   /// In the file's order, for looking rows up.

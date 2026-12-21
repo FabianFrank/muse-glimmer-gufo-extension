@@ -105,6 +105,9 @@ public:
 private:
   void Layer(std::span<const Run> runs, std::uint32_t index,
              std::uint32_t rows);
+  /// The same for a GGUF model: FP32 activations, no trained rounding.
+  void LayerGguf(std::span<const Run> runs, std::uint32_t index,
+                 std::uint32_t rows);
   /// Adds layer `index`'s output to the fused features; after the last one
   /// the drafter reads, stores its keys and values.
   void FuseDraft(std::span<const Run> runs, std::uint32_t index,
@@ -125,6 +128,7 @@ private:
   float *attn_gate_{nullptr}, *attn_{nullptr}, *partials_{nullptr};
   std::uint16_t* q_half_{nullptr};
   float *gate_{nullptr}, *up_{nullptr}, *logits_{nullptr};
+  float* xn_{nullptr};  ///< GGUF: the normalized input of a projection
   DeviceActivations act_;
   float *fused_{nullptr}, *fused_part_{nullptr};
   DeviceActivations draft_act_;

@@ -1,0 +1,249 @@
+// GPU checks for the GGUF path: ProjectGgml across every supported format
+// (accuracy against CPU dequantization, bit-exact batch invariance for 1..16
+// rows, and prefill > 16 rows), plus Executor against ReferenceLogits on a
+// mixed-format TinyGguf model.
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <random>
+#include <vector>
+
+#include "check.hpp"
+#include "hip/device_model.hpp"
+#include "hip/executor.hpp"
+#include "hip/ggml_gemv.hpp"
+#include "reference.hpp"
+#include "tiny_gguf.hpp"
+#include "weights.hpp"
+
+using namespace gufo::models::muse_glimmer;
+using gufo::core::GgmlType;
+
+namespace {
+
+constexpr std::array kTypes{
+    GgmlType::kF32,  GgmlType::kF16,    GgmlType::kBF16,  GgmlType::kQ4_0,
+    GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kIQ3_S, GgmlType::kQ4_K,
+    GgmlType::kQ5_K, GgmlType::kQ6_K,   GgmlType::kIQ4_XS};
+
+rocm::GgmlKind ToKind(GgmlType type) {
+  switch (type) {
+    case GgmlType::kF32:
+      return rocm::GgmlKind::kF32;
+    case GgmlType::kF16:
+      return rocm::GgmlKind::kF16;
+    case GgmlType::kBF16:
+      return rocm::GgmlKind::kBF16;
+    case GgmlType::kQ4_0:
+      return rocm::GgmlKind::kQ4_0;
+    case GgmlType::kQ8_0:
+      return rocm::GgmlKind::kQ8_0;
+    case GgmlType::kIQ4_NL:
+      return rocm::GgmlKind::kIQ4_NL;
+    case GgmlType::kIQ3_S:
+      return rocm::GgmlKind::kIQ3_S;
+    case GgmlType::kQ4_K:
+      return rocm::GgmlKind::kQ4_K;
+    case GgmlType::kQ5_K:
+      return rocm::GgmlKind::kQ5_K;
+    case GgmlType::kQ6_K:
+      return rocm::GgmlKind::kQ6_K;
+    case GgmlType::kIQ4_XS:
+      return rocm::GgmlKind::kIQ4_XS;
+    default:
+      CHECK(false);
+      return rocm::GgmlKind::kF32;
+  }
+}
+
+void HipCheck(hipError_t status) {
+  CHECK(status == hipSuccess);
+}
+
+std::vector<std::uint8_t> RandomMatrix(GgmlType type, std::uint32_t rows,
+                                       std::uint32_t cols,
+                                       std::mt19937& random) {
+  const auto layout = test::LayoutOf(type);
+  const std::size_t blocks = std::size_t{rows} * cols / layout.block_elements;
+  std::vector<std::uint8_t> bytes(blocks * layout.block_bytes);
+  for (auto& byte : bytes)
+    byte = static_cast<std::uint8_t>(random());
+  for (std::size_t b = 0; b < blocks && layout.scale_offset >= 0; ++b) {
+    std::uint8_t* block = bytes.data() + b * layout.block_bytes;
+    for (const int at : {layout.scale_offset, layout.second_scale_offset}) {
+      if (at < 0)
+        continue;
+      const auto value = std::uint16_t(0x1400 + (random() & 0xFFU));
+      std::memcpy(block + at, &value, 2);
+    }
+  }
+  if (type == GgmlType::kF32 || type == GgmlType::kF16 ||
+      type == GgmlType::kBF16) {
+    for (std::size_t i = 0; i + layout.block_bytes <= bytes.size();
+         i += layout.block_bytes) {
+      if (type == GgmlType::kF32) {
+        const float value = float(int(random() & 0xFFU) - 128) / 1024.0F;
+        std::memcpy(&bytes[i], &value, 4);
+      } else {
+        const std::uint16_t value =
+            type == GgmlType::kBF16
+                ? std::uint16_t(0x3B80 + (random() & 0x7FU) +
+                                ((random() & 1U) << 15U))
+                : std::uint16_t(0x1C00 + (random() & 0x3FFU) +
+                                ((random() & 1U) << 15U));
+        std::memcpy(&bytes[i], &value, 2);
+      }
+    }
+  }
+  return bytes;
+}
+
+void TestProjections() {
+  constexpr std::uint32_t kRows = 19;
+  constexpr std::uint32_t kCols = 512;
+  constexpr std::uint32_t kPrefill = 37;
+  std::mt19937 random(42);
+  std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+  std::vector<float> x_host(std::size_t{kPrefill} * kCols);
+  for (float& v : x_host)
+    v = dist(random);
+
+  float* x_dev = nullptr;
+  float* y_dev = nullptr;
+  HipCheck(hipMalloc(&x_dev, x_host.size() * sizeof(float)));
+  HipCheck(hipMalloc(&y_dev, std::size_t{kPrefill} * kRows * sizeof(float)));
+  HipCheck(hipMemcpy(x_dev, x_host.data(), x_host.size() * sizeof(float),
+                     hipMemcpyHostToDevice));
+
+  hipStream_t stream = nullptr;
+  HipCheck(hipStreamCreate(&stream));
+
+  for (const GgmlType type : kTypes) {
+    const auto w_host = RandomMatrix(type, kRows, kCols, random);
+    const std::size_t row_bytes = gufo::core::EncodedSizeBytes(type, kCols);
+    CHECK(row_bytes == rocm::GgmlRowBytes(ToKind(type), kCols));
+
+    std::uint8_t* w_dev = nullptr;
+    HipCheck(hipMalloc(&w_dev, w_host.size()));
+    HipCheck(
+        hipMemcpy(w_dev, w_host.data(), w_host.size(), hipMemcpyHostToDevice));
+    const rocm::DeviceGgml w{
+        .rows = kRows, .cols = kCols, .kind = ToKind(type), .data = w_dev};
+
+    // CPU reference.
+    std::vector<float> ref(std::size_t{kPrefill} * kRows);
+    std::vector<float> decoded(kCols);
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      CHECK(gufo::quant::DequantizeRow(type, w_host.data() + r * row_bytes,
+                                       decoded.data(), kCols));
+      for (std::uint32_t t = 0; t < kPrefill; ++t) {
+        double sum = 0.0;
+        for (std::uint32_t c = 0; c < kCols; ++c)
+          sum += double{decoded[c]} * x_host[std::size_t{t} * kCols + c];
+        ref[std::size_t{t} * kRows + r] = static_cast<float>(sum);
+      }
+    }
+
+    // Batch invariance: single-row output must equal batch-16 bit-for-bit.
+    std::vector<float> single(kRows);
+    rocm::ProjectGgml(w, x_dev, y_dev, 1, stream);
+    HipCheck(hipStreamSynchronize(stream));
+    HipCheck(hipMemcpy(single.data(), y_dev, kRows * sizeof(float),
+                       hipMemcpyDeviceToHost));
+
+    std::vector<float> batch16(std::size_t{rocm::kMaxGemvRows} * kRows);
+    rocm::ProjectGgml(w, x_dev, y_dev, rocm::kMaxGemvRows, stream);
+    HipCheck(hipStreamSynchronize(stream));
+    HipCheck(hipMemcpy(batch16.data(), y_dev, batch16.size() * sizeof(float),
+                       hipMemcpyDeviceToHost));
+
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      CHECK(std::memcmp(&single[r], &batch16[r], sizeof(float)) == 0);
+    }
+    for (std::size_t i = 0; i < batch16.size(); ++i) {
+      const float diff = std::fabs(batch16[i] - ref[i]);
+      const float tol = 1e-4F + 1e-4F * std::fabs(ref[i]);
+      CHECK(std::isfinite(batch16[i]) && diff <= tol);
+    }
+
+    // Prefill (> kMaxGemvRows) uses FP16 WMMA tiles.
+    std::vector<float> full(std::size_t{kPrefill} * kRows);
+    rocm::ProjectGgml(w, x_dev, y_dev, kPrefill, stream);
+    HipCheck(hipStreamSynchronize(stream));
+    HipCheck(hipMemcpy(full.data(), y_dev, full.size() * sizeof(float),
+                       hipMemcpyDeviceToHost));
+
+    for (std::size_t i = 0; i < full.size(); ++i) {
+      const float diff = std::fabs(full[i] - ref[i]);
+      const float tol = 2e-2F + 5e-3F * std::fabs(ref[i]);
+      if (!std::isfinite(full[i]) || diff > tol) {
+        std::fprintf(stderr, "type=%s i=%zu full=%g ref=%g diff=%g tol=%g\n",
+                     std::string(gufo::core::ToString(type)).c_str(), i,
+                     full[i], ref[i], diff, tol);
+        CHECK(false);
+      }
+    }
+
+    HipCheck(hipFree(w_dev));
+  }
+
+  HipCheck(hipStreamDestroy(stream));
+  HipCheck(hipFree(x_dev));
+  HipCheck(hipFree(y_dev));
+}
+
+void TestExecutor() {
+  const test::TinyGguf files(kTypes);
+  std::string error;
+  const auto weights = ModelWeights::Open(files.file, &error);
+  CHECK(weights && weights->IsGguf());
+
+  auto model = rocm::DeviceModel::Upload(*weights, &error);
+  CHECK(model);
+
+  const std::vector<std::int32_t> tokens{1, 5, 3, 3, 9, 15, 0, 2};
+  const auto ref = ReferenceLogits(*weights, tokens, {.half_attention = true});
+
+  rocm::Executor executor(*model, 16, 16, 64);
+  auto cache = executor.CreateCache(64, &error);
+  CHECK(cache);
+  executor.Forward(*cache, tokens, 0,
+                   static_cast<std::uint32_t>(tokens.size()));
+  std::vector<float> got;
+  executor.ReadLogits(&got);
+  CHECK(got.size() == ref.size());
+
+  float max_diff = 0.0F;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    CHECK(std::isfinite(got[i]));
+    max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+  }
+  CHECK(max_diff < 5e-2F);
+
+  // Step-by-step decode must match the batch forward bit-for-bit.
+  auto step_cache = executor.CreateCache(64, &error);
+  CHECK(step_cache);
+  for (std::uint32_t t = 0; t < tokens.size(); ++t) {
+    executor.Forward(*step_cache, std::span(tokens).subspan(t, 1), t, 1);
+    std::vector<float> row;
+    executor.ReadLogits(&row);
+    for (std::uint32_t v = 0; v < weights->config.vocab_size; ++v) {
+      CHECK(std::memcmp(&row[v],
+                        &got[std::size_t{t} * weights->config.vocab_size + v],
+                        sizeof(float)) == 0);
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestProjections();
+  TestExecutor();
+  return 0;
+}

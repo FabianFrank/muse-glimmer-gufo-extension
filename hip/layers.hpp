@@ -42,8 +42,15 @@ struct AddNormArgs {
   DeviceActivations out;
   std::uint32_t rows;
   std::uint32_t cols;
+  /// When non-null, the normalized rows [rows][cols] go here as FP32 and
+  /// `out` is not written.
+  float* out_float{nullptr};
 };
 void AddNormQuantize(const AddNormArgs& args, hipStream_t stream);
+
+/// out[i] = silu(gate[i]) * up[i] for `count` values; `out` may be `gate`.
+void SwiGluFloat(const float* gate, const float* up, float* out,
+                 std::size_t count, hipStream_t stream);
 
 /// out[r] = QuantizeActivations(silu(gate[r]) * up[r]).
 void SwiGluQuantize(const float* gate, const float* up,
@@ -106,6 +113,8 @@ struct PrepareArgs {
   /// queries unrotated.
   const double* turns;
   bool int4_kv;  ///< Trained INT4 rounding of keys and values.
+  /// Rotary pairs are components (2i, 2i + 1) of a head, not (i, i + 64).
+  bool interleaved_rope{false};
 };
 void PrepareAttention(const PrepareArgs& args, hipStream_t stream);
 

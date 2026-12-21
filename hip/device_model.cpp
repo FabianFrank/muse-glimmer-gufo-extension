@@ -11,21 +11,40 @@ namespace {
 
 void Place(const ModelWeights& weights, Arena& arena, DeviceModel* out) {
   const Config& c = weights.config;
-  out->embedding = arena.AddTable(weights.embedding);
-  out->lm_head = arena.Add(weights.lm_head);
+  const bool gguf = weights.IsGguf();
+  if (gguf) {
+    out->gembedding = arena.Add(weights.ggml_embedding);
+    out->glm_head = arena.Add(weights.ggml_lm_head);
+  } else {
+    out->embedding = arena.AddTable(weights.embedding);
+    out->lm_head = arena.Add(weights.lm_head);
+  }
   out->output_norm = arena.Add(weights.output_norm);
   out->layers.clear();
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
     const LayerWeights& w = weights.layers[i];
     DeviceLayer layer;
-    layer.q = arena.Add(w.q);
-    layer.k = arena.Add(w.k);
-    layer.v = arena.Add(w.v);
-    layer.attn_gate = arena.Add(w.attn_gate);
-    layer.o = arena.Add(w.o);
-    layer.ffn_gate = arena.Add(w.ffn_gate);
-    layer.ffn_up = arena.Add(w.ffn_up);
-    layer.ffn_down = arena.Add(w.ffn_down);
+    if (gguf) {
+      layer.gq = arena.Add(w.ggml.q);
+      layer.gk = arena.Add(w.ggml.k);
+      layer.gv = arena.Add(w.ggml.v);
+      layer.gattn_gate = arena.Add(w.ggml.attn_gate);
+      layer.go = arena.Add(w.ggml.o);
+      layer.gffn_gate = arena.Add(w.ggml.ffn_gate);
+      layer.gffn_up = arena.Add(w.ggml.ffn_up);
+      layer.gffn_down = arena.Add(w.ggml.ffn_down);
+      layer.q_norm = arena.Add(w.q_norm);
+      layer.k_norm = arena.Add(w.k_norm);
+    } else {
+      layer.q = arena.Add(w.q);
+      layer.k = arena.Add(w.k);
+      layer.v = arena.Add(w.v);
+      layer.attn_gate = arena.Add(w.attn_gate);
+      layer.o = arena.Add(w.o);
+      layer.ffn_gate = arena.Add(w.ffn_gate);
+      layer.ffn_up = arena.Add(w.ffn_up);
+      layer.ffn_down = arena.Add(w.ffn_down);
+    }
     layer.attn_norm = arena.Add(w.attn_norm);
     layer.post_attn_norm = arena.Add(w.post_attn_norm);
     layer.ffn_norm = arena.Add(w.ffn_norm);

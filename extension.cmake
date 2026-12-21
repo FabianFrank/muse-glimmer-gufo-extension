@@ -44,7 +44,8 @@ if(TARGET gufo_muse_glimmer_hip)
   # the division and the square root are named as correctly rounded: that is
   # clang's default, and the CPU reference depends on it.
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
-    SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp hip/layers.hip.cpp
+    SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp
+      hip/ggml_gemv.hip.cpp hip/layers.hip.cpp
       hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
       vision/kernels.hip.cpp
     OPTIONS -O3 -fno-fast-math -ffp-contract=off
@@ -104,12 +105,13 @@ endfunction()
 _muse_glimmer_test(chat_template)
 _muse_glimmer_test(config)
 _muse_glimmer_test(draft_policy)
+_muse_glimmer_test(gguf gufo_muse_glimmer_reference)
 _muse_glimmer_test(output_stream)
 _muse_glimmer_test(tokenizer)
 _muse_glimmer_test(vision)
 _muse_glimmer_test(weights gufo_muse_glimmer_reference)
 foreach(name IN ITEMS projection attention executor session drafter
-    vision_encoder)
+    vision_encoder gguf_gpu)
   _muse_glimmer_test(${name}
     gufo_muse_glimmer_hip gufo_muse_glimmer_reference gufo_ext_hip)
   if(TARGET muse_glimmer_${name}_test)
