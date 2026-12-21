@@ -3,6 +3,25 @@
 Notable user-facing changes are recorded here. Versions follow `version` in
 [extension.json](extension.json).
 
+## Unreleased
+
+### Features
+
+* **gguf:** support loading Muse Glimmer 1.5 30B GGUF checkpoints (including
+  Unsloth `UD-IQ4_XS` and `UD-Q4_K_XL`, and Meta's `Q4_K` GGUF) across text
+  (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `IQ4_NL`, `IQ3_S`, `Q4_K`, `Q5_K`,
+  `Q6_K`, `IQ4_XS`), GGUF DFlash2 drafting (`--dflash-model`), and GGUF vision
+  (`--mmproj`).
+
+### Performance
+
+* **gguf:** software-pipelined Q8_1 INT8-WMMA decode and tiled prefill kernels
+  for `Q4_K`, `Q5_K`, `IQ3_S`, and `Q6_K`, upload-time 16-byte header/payload
+  splitting for `Q4_K`/`Q5_K`, fused `AddNormQuantize` / `SwiGluQ8` activation
+  quantization, and dual-stream overlap for mixed-quant attention projections.
+  Reaches 13.55 tok/s decode and 450.9 tok/s prefill on `UD-IQ4_XS` with
+  bit-identical 1..16 batch invariance.
+
 ## 0.1.1 (2026-12-20)
 
 Built on Gufo main `107c2c2f` (v0.43.0-77, API 0.3.122); needs extension API

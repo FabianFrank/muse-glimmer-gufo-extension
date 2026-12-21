@@ -63,6 +63,23 @@ the text from the prompt cache:
 Answers are short, and decode at 28 to 46 tok/s at 64,016 tokens and 20 to 44 at
 249,445.
 
+## GGUF models
+
+`muse_glimmer_gpu_probe`, without drafting, December 21, 2026, on Unsloth's
+`Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf` (15.67 GB, mixed `Q4_K`/`Q5_K`/`IQ3_S`/`Q6_K`/`IQ4_XS`)
+and `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15.69 GB, `Q4_K`).
+
+| Model | Depth | Prefill, 2,048 tokens | Decode | 8 tokens | 16 tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `UD-IQ4_XS` | 0 | 450.9 tok/s | 73.8 ms (13.55 tok/s) | 76.1 ms | 78.7 ms |
+| `UD-IQ4_XS` | 16,384 | 415.4 tok/s | 76.1 ms (13.14 tok/s) | 78.6 ms | 82.7 ms |
+| `UD-IQ4_XS` | 32,768 | 381.9 tok/s | 76.7 ms (13.03 tok/s) | 80.0 ms | 85.1 ms |
+| `UD-Q4_K_XL` | 0 | 438.9 tok/s | 74.2 ms (13.47 tok/s) | 76.1 ms | 78.7 ms |
+
+Upload takes 0.8 to 1.0 s. `UD-IQ4_XS` is faster than `UD-Q4_K_XL` and within
+12% of Meta's INT4 safetensors (`65.1 ms`) while achieving lower perplexity
+([QUALITY.md](QUALITY.md#gguf-models-ud-iq4_xs-and-ud-q4_k_xl)).
+
 ## llama.cpp
 
 `e922afc6e` (ROCm) with Meta's INT4 GGUF and DFlash drafter, December 18, 2026.
