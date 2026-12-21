@@ -3,7 +3,10 @@
 Notable user-facing changes are recorded here. Versions follow `version` in
 [extension.json](extension.json).
 
-## Unreleased
+## 0.2.0 (2026-12-21)
+
+Built on Gufo `v0.44.0` (`6162ae2`, API 0.3.122); needs extension API 0.3.116
+or later.
 
 ### Features
 
