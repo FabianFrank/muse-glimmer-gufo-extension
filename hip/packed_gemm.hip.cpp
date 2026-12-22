@@ -237,14 +237,12 @@ bool LaunchPackedGemm(std::span<const Projection> projections,
       part.y += std::size_t{first} * part.rows;
     const std::size_t cols = projections[0].w.cols;
     const std::uint32_t tok_blocks = (count + kTokens - 1) / kTokens;
-    GemmKernel<kPartial>
-        <<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
-            some,
-            reinterpret_cast<const uint4*>(x.codes) + first * (cols / 16),
-            x.sums + first * (cols / kGroup), x.scale + first,
-            static_cast<int>(cols), static_cast<int>(count),
-            static_cast<int>(row_blocks), static_cast<int>(tok_blocks),
-            static_cast<int>(std::min(sweep, tok_blocks)));
+    GemmKernel<kPartial><<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
+        some, reinterpret_cast<const uint4*>(x.codes) + first * (cols / 16),
+        x.sums + first * (cols / kGroup), x.scale + first,
+        static_cast<int>(cols), static_cast<int>(count),
+        static_cast<int>(row_blocks), static_cast<int>(tok_blocks),
+        static_cast<int>(std::min(sweep, tok_blocks)));
   };
   const std::uint32_t whole = rows / kTokens * kTokens;
   if (whole != 0)

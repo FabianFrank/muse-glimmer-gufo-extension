@@ -19,8 +19,8 @@ Engine::Engine(std::unique_ptr<rocm::DeviceModel> model,
       options_(options),
       prefill_(*model_, options.pass_rows, 1, options.max_context,
                draft_.get()),
-      decode_(*model_, kMaxVerifyRows, kMaxVerifyRows, options.max_context,
-              draft_.get()) {
+      decode_(*model_, VerifyRows(*model_), VerifyRows(*model_),
+              options.max_context, draft_.get()) {
   if (draft_)
     drafter_ =
         std::make_unique<rocm::Drafter>(*model_, *draft_, kMaxDraftSessions);
@@ -108,7 +108,7 @@ void Engine::Verify(std::span<const Sequence> sequences) {
   std::vector<rocm::Executor::Run> runs;
   std::vector<std::int32_t> tokens;
   for (const auto& [session, next] : sequences) {
-    if (next.empty() || next.size() > kMaxVerifyRows ||
+    if (next.empty() || next.size() > kMaxSessionRows ||
         next.size() > options_.max_context - session->position)
       throw std::invalid_argument("muse_glimmer: decode out of range");
     tokens.insert(tokens.end(), next.begin(), next.end());
@@ -116,7 +116,7 @@ void Engine::Verify(std::span<const Sequence> sequences) {
                     .rows = static_cast<std::uint32_t>(next.size()),
                     .first_position = session->position});
   }
-  if (tokens.empty() || tokens.size() > kMaxVerifyRows)
+  if (tokens.empty() || tokens.size() > MaxVerifyRows())
     throw std::invalid_argument("muse_glimmer: decode out of range");
   for (const auto& [session, next] : sequences)
     Announce(*session, static_cast<std::uint32_t>(next.size()));

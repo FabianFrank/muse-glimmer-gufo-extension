@@ -229,6 +229,9 @@ void TestProjections() {
     HipCheck(hipMemcpy(full.data(), y_dev, full.size() * sizeof(float),
                        hipMemcpyDeviceToHost));
 
+    // Its rows have the bits of the narrow kernels'.
+    CHECK(std::memcmp(full.data(), batch16.data(),
+                      batch16.size() * sizeof(float)) == 0);
     for (std::size_t i = 0; i < full.size(); ++i) {
       const float diff = std::fabs(full[i] - ref[i]);
       const float tol = abs_tol + rel_tol * std::fabs(ref[i]);

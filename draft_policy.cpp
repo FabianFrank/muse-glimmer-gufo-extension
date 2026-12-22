@@ -8,12 +8,18 @@
 namespace gufo::models::muse_glimmer {
 namespace {
 
-/// Milliseconds of a forward by rows and of a draft block per session, on a
-/// Radeon 8060S at short depth (draft_probe bench, after E15-E21).
-constexpr std::array<double, 17> kForwardMs{0.0,  67.0, 67.0, 67.1, 67.3, 67.7,
-                                            67.9, 67.9, 68.1, 68.9, 69.0, 68.9,
-                                            69.1, 69.7, 69.9, 69.7, 70.0};
-constexpr double kDraftMs = 10.9;
+/// Milliseconds of a forward by rows and of a draft by its sessions, on a
+/// Radeon 8060S at short depth with the INT4 weights (draft_probe bench, E25).
+constexpr std::array<double, 33> kForwardMs{
+    0.0,  67.0, 67.0, 67.2, 67.4, 67.8, 67.9, 68.0, 68.2, 69.0, 69.1,
+    69.0, 69.2, 69.8, 70.1, 69.9, 70.1, 84.3, 84.3, 84.4, 83.7, 83.9,
+    84.0, 84.2, 84.4, 85.0, 85.1, 85.2, 85.3, 85.6, 85.9, 85.9, 86.1};
+constexpr std::array<double, 9> kDraftMs{0.0,  11.1, 13.0, 16.9, 18.1,
+                                         21.8, 22.9, 27.4, 28.5};
+
+double DraftMs(std::size_t sessions) {
+  return kDraftMs[std::min(sessions, kDraftMs.size() - 1)];
+}
 
 double ForwardMs(std::size_t rows) {
   return kForwardMs[std::min(rows, kForwardMs.size() - 1)];
@@ -118,7 +124,7 @@ std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
                : -1.0;
   };
   std::ranges::fill(reach, 1.0);
-  const double spent = kDraftMs * static_cast<double>(chains.size());
+  const double spent = DraftMs(chains.size());
   std::size_t rows = chains.size();
   auto expected = static_cast<double>(rows);
   double best_rate = expected / (spent + ForwardMs(rows));
@@ -155,8 +161,7 @@ void DraftBackoff::Observe(std::size_t tokens, std::size_t sessions,
                            std::size_t rows) {
   // The tokens plain steps would have given in the same time.
   tokens_ += static_cast<double>(tokens);
-  plain_ += (kDraftMs * static_cast<double>(sessions) + ForwardMs(rows)) /
-            ForwardMs(sessions);
+  plain_ += (DraftMs(sessions) + ForwardMs(rows)) / ForwardMs(sessions);
   if (++cycles_ < 8)
     return;
   penalty_ = tokens_ < plain_ ? std::clamp(2 * penalty_, 8, 64) : 0;

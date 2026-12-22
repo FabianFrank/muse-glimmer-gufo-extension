@@ -47,11 +47,11 @@ struct EngineOptions {
 class Engine {
 public:
   static constexpr std::uint32_t kMaxBatch = 8;
-  /// Most tokens of one Verify, and the most drafts of one session in it.
-  static constexpr std::uint32_t kMaxVerifyRows = rocm::kMaxGemvRows;
+  /// Most tokens of one session in a Verify, and its most drafts.
+  static constexpr std::uint32_t kMaxSessionRows = rocm::kMaxGemvRows;
   static constexpr std::uint32_t kMaxDrafts = rocm::kDraftBlock - 1;
   /// Most sessions of one Draft.
-  static constexpr std::uint32_t kMaxDraftSessions = 4;
+  static constexpr std::uint32_t kMaxDraftSessions = kMaxBatch;
 
   /// `draft` may be null. Throws std::runtime_error when device memory runs
   /// out.
@@ -84,7 +84,12 @@ public:
     Session* session;
     std::span<const std::int32_t> tokens;
   };
-  /// Evaluates each session's next tokens, kMaxVerifyRows in all, and leaves
+  /// Most tokens of one Verify. The packed INT4 products give a row the same
+  /// bits in either kernel; those of GGUF only up to kMaxGemvRows rows.
+  [[nodiscard]] std::uint32_t MaxVerifyRows() const {
+    return VerifyRows(*model_);
+  }
+  /// Evaluates each session's next tokens, MaxVerifyRows in all, and leaves
   /// the sessions where they were. Each row's logits are exactly those of
   /// decoding the tokens one at a time.
   void Verify(std::span<const Sequence> sequences);
@@ -122,6 +127,10 @@ public:
   }
 
 private:
+  static std::uint32_t VerifyRows(const rocm::DeviceModel& model) {
+    return model.config.qat_rounding ? 2 * rocm::kMaxGemvRows
+                                     : rocm::kMaxGemvRows;
+  }
   static void Announce(Session& session, std::uint32_t rows);
 
   std::unique_ptr<rocm::DeviceModel> model_;

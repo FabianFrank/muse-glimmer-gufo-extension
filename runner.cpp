@@ -717,7 +717,7 @@ private:
     // Prompt lookup first (skips the drafter when a copy matches), then draft.
     std::vector<Lane*> drafting;
     std::vector<Engine::DraftRequest> requests;
-    std::size_t budget_rows = Engine::kMaxVerifyRows - lanes.size();
+    std::size_t budget_rows = engine_->MaxVerifyRows() - lanes.size();
     for (Lane& lane : lanes) {
       const Session& session = lane.state->session();
       const bool can_spec =

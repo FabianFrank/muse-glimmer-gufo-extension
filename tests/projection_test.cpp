@@ -108,6 +108,9 @@ void TestShape(std::uint32_t m, std::uint32_t k) {
   for (std::uint32_t row = 0; row < m; ++row)
     CHECK(wide[std::size_t{kBatch} * m + row] == 12345.0F);
 
+  // A row's bits do not depend on the kernel that computes it.
+  CHECK(std::memcmp(wide.data(), y.data(), y.size() * sizeof(float)) == 0);
+
   // Against the oracle, relative to the size of the summed products.
   const PackedMatrix host{m, k,
                           reinterpret_cast<const std::uint8_t*>(codes.data()),

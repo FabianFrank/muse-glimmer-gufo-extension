@@ -81,23 +81,6 @@ Drafter::~Drafter() {
   (void)hipHostFree(host_);
 }
 
-void Drafter::ProjectBlocks(std::initializer_list<Projection> projections,
-                            std::uint32_t rows) {
-  const std::size_t cols = projections.begin()->w.cols;
-  for (std::uint32_t row = 0; row < rows; row += kMaxGemvRows) {
-    const std::size_t at = row;
-    std::vector<Projection> part;
-    for (const Projection& p : projections)
-      part.push_back({p.w, p.y + at * p.w.rows});
-    if (!LaunchPackedGemv(part,
-                          {.codes = act_.codes + at * (cols / 4),
-                           .sums = act_.sums + at * (cols / kGroupSize),
-                           .scale = act_.scale + at},
-                          std::min(rows - row, kMaxGemvRows), stream_))
-      throw std::logic_error("muse_glimmer: unsupported projection");
-  }
-}
-
 void Drafter::Draft(std::span<const Request> requests) {
   const DraftConfig& c = draft_.config;
   if (requests.empty() || requests.size() > max_blocks_)
@@ -129,7 +112,7 @@ void Drafter::Draft(std::span<const Request> requests) {
       ProjectGgml({{w.gq, q_}, {w.gk, k_}, {w.gv, v_}}, y_, rows, stream_);
     } else {
       ConvolveQuantize(w.attn_conv, dynamic_, h_, act_, rows, hidden, stream_);
-      ProjectBlocks({{w.q, q_}, {w.k, k_}, {w.v, v_}}, rows);
+      Project({{w.q, q_}, {w.k, k_}, {w.v, v_}}, act_, rows, stream_);
     }
     for (std::uint32_t b = 0; b < blocks; ++b) {
       const std::size_t row = std::size_t{b} * kDraftBlock;
@@ -164,7 +147,7 @@ void Drafter::Draft(std::span<const Request> requests) {
       ProjectGgml({{w.go, y_}}, q_, rows, stream_);
     } else {
       QuantizeActivationRows(q_, act_, rows, c.QDim(), stream_);
-      ProjectBlocks({{w.o, y_}}, rows);
+      Project({{w.o, y_}}, act_, rows, stream_);
     }
     ConvolveResidualNorm(w.attn_conv, dynamic_, y_, x_, w.ffn_norm, c.rms_eps,
                          h_, rows, hidden, stream_);
@@ -177,9 +160,9 @@ void Drafter::Draft(std::span<const Request> requests) {
       ProjectGgml({{w.gffn_down, y_}}, gate_, rows, stream_);
     } else {
       ConvolveQuantize(w.ffn_conv, dynamic_, h_, act_, rows, hidden, stream_);
-      ProjectBlocks({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, rows);
+      Project({{w.ffn_gate, gate_}, {w.ffn_up, up_}}, act_, rows, stream_);
       SwiGluQuantize(gate_, up_, act_, rows, c.ffn_size, stream_);
-      ProjectBlocks({{w.ffn_down, y_}}, rows);
+      Project({{w.ffn_down, y_}}, act_, rows, stream_);
     }
     const float* next_norm = i + 1 < draft_.layers.size()
                                  ? draft_.layers[i + 1].attn_norm
@@ -188,24 +171,24 @@ void Drafter::Draft(std::span<const Request> requests) {
                          rows, hidden, stream_);
   }
   // The anchors' rows propose nothing.
-  if (target_.config.qat_rounding)
-    QuantizeActivationRows(h_, act_, rows, hidden, stream_);
   for (std::uint32_t b = 0; b < blocks; ++b) {
     const std::size_t row = std::size_t{b} * kDraftBlock + 1;
     const std::size_t out = std::size_t{b} * kDrafts;
     MultiplyBrain(draft_.selector, c.rank, h_ + row * hidden,
                   condition_ + out * c.rank, kDrafts, hidden, stream_);
     if (target_.config.qat_rounding) {
-      Project({{target_.lm_head, logits_ + out * c.vocab_size}},
-              {.codes = act_.codes + row * (hidden / 4),
-               .sums = act_.sums + row * (hidden / kGroupSize),
-               .scale = act_.scale + row},
-              kDrafts, stream_);
+      QuantizeActivationRows(h_ + row * hidden,
+                             {.codes = act_.codes + out * (hidden / 4),
+                              .sums = act_.sums + out * (hidden / kGroupSize),
+                              .scale = act_.scale + out},
+                             kDrafts, hidden, stream_);
     } else {
       ProjectGgml({{target_.glm_head, logits_ + out * c.vocab_size}},
                   h_ + row * hidden, kDrafts, stream_);
     }
   }
+  if (target_.config.qat_rounding)
+    Project({{target_.lm_head, logits_}}, act_, blocks * kDrafts, stream_);
   TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_,
                 gate_);
   ScoreCandidates({.logits = logits_,

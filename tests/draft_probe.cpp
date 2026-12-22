@@ -123,12 +123,12 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
   constexpr std::uint32_t kPass = 2048;
   constexpr std::uint32_t kContext = 32768 + 2 * kPass;
   rocm::Executor prefill(model, kPass, 1, kContext, &draft);
-  rocm::Executor decode(model, 16, 16, kContext, &draft);
+  rocm::Executor decode(model, 32, 32, kContext, &draft);
   rocm::Executor plain(model, 16, 16, kContext);
   rocm::Drafter drafter(model, draft, 8);
   std::string error;
   std::vector<std::unique_ptr<rocm::KvCache>> caches;
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 8; ++i) {
     caches.push_back(prefill.CreateCache(kContext, &error));
     if (!caches.back())
       throw std::runtime_error(error);
@@ -150,12 +150,21 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
     const std::uint32_t end = at + kPass;
     std::printf("depth %u: prefill %.0f tok/s\n", end, kPass / ms * 1e3);
     std::printf("  forward ms by rows:");
-    for (std::uint32_t rows = 1; rows <= 16; ++rows)
+    for (std::uint32_t rows = 1; rows <= 32; ++rows) {
+      // A session has at most 16 of them.
+      const std::uint32_t first = std::min(rows, 16U);
+      std::vector<rocm::Executor::Run> runs{
+          {.cache = caches[0].get(), .rows = first, .first_position = end}};
+      if (rows > first)
+        runs.push_back({.cache = caches[1].get(),
+                        .rows = rows - first,
+                        .first_position = end});
       std::printf(" %.1f", Time([&] {
-                    decode.Forward(*caches[0], std::span(tokens).first(rows),
-                                   end, rows);
+                    (void)decode.Forward(runs, std::span(tokens).first(rows),
+                                         rows);
                     (void)decode.ReadArgmax();
                   }));
+    }
     std::printf("\n  without the drafter's context, 1 and 16 rows: %.1f %.1f\n",
                 Time([&] {
                   plain.Forward(*caches[0], std::span(tokens).first(1), end, 1);
@@ -166,11 +175,13 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
                                 16);
                   (void)plain.ReadArgmax();
                 }));
-    const rocm::Drafter::Request requests[] = {{caches[0].get(), end, 1000},
-                                               {caches[1].get(), end, 1000}};
-    std::printf("  draft ms, 1 and 2 blocks: %.1f %.1f\n",
-                Time([&] { drafter.Draft(std::span(requests).first(1)); }),
-                Time([&] { drafter.Draft(requests); }));
+    std::vector<rocm::Drafter::Request> requests;
+    std::printf("  draft ms by blocks:");
+    for (const auto& cache : caches) {
+      requests.push_back({cache.get(), end, 1000});
+      std::printf(" %.1f", Time([&] { drafter.Draft(requests); }));
+    }
+    std::printf("\n");
   }
 }
 
