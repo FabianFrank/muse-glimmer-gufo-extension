@@ -65,10 +65,10 @@ struct Q8Activations {
 };
 
 /// y = x W^T for `rows` rows of FP32 activations x [rows][w.cols], giving
-/// y [rows][w.rows]. Up to kMaxGemvRows rows use one WMMA pass over the
-/// weights and are bit-identical across batch sizes 1..kMaxGemvRows; longer
-/// batches use a 128x128 tiled WMMA prefill GEMM. When `prequantized` is
-/// non-null, INT8-WMMA kernels reuse it instead of running QuantizeQ8_1Kernel.
+/// y [rows][w.rows]. Up to 2 * kMaxGemvRows rows use one WMMA pass over the
+/// weights, longer batches a 128x128 tiled WMMA prefill GEMM. A row has the
+/// same bits in every batch. When `prequantized` is non-null, INT8-WMMA kernels
+/// reuse it instead of running QuantizeQ8_1Kernel.
 void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
                  std::uint32_t rows, hipStream_t stream,
                  const Q8Activations* prequantized = nullptr);

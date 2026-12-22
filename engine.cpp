@@ -19,8 +19,8 @@ Engine::Engine(std::unique_ptr<rocm::DeviceModel> model,
       options_(options),
       prefill_(*model_, options.pass_rows, 1, options.max_context,
                draft_.get()),
-      decode_(*model_, VerifyRows(*model_), VerifyRows(*model_),
-              options.max_context, draft_.get()) {
+      decode_(*model_, kMaxVerifyRows, kMaxVerifyRows, options.max_context,
+              draft_.get()) {
   if (draft_)
     drafter_ =
         std::make_unique<rocm::Drafter>(*model_, *draft_, kMaxDraftSessions);
@@ -116,7 +116,7 @@ void Engine::Verify(std::span<const Sequence> sequences) {
                     .rows = static_cast<std::uint32_t>(next.size()),
                     .first_position = session->position});
   }
-  if (tokens.empty() || tokens.size() > MaxVerifyRows())
+  if (tokens.empty() || tokens.size() > kMaxVerifyRows)
     throw std::invalid_argument("muse_glimmer: decode out of range");
   for (const auto& [session, next] : sequences)
     Announce(*session, static_cast<std::uint32_t>(next.size()));

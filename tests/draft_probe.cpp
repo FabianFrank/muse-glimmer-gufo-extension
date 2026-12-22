@@ -108,7 +108,7 @@ using Clock = std::chrono::steady_clock;
 template<class Run>
 double Time(const Run& run) {
   std::vector<double> times;
-  for (int i = 0; i < 15; ++i) {
+  for (int i = 0; i < 9; ++i) {
     const auto start = Clock::now();
     run();
     times.push_back(
@@ -136,17 +136,14 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
   std::vector<std::int32_t> tokens(kPass);
   for (std::size_t i = 0; i < tokens.size(); ++i)
     tokens[i] = static_cast<std::int32_t>(1000 + i * 7919 % 100000);
-  for (std::uint32_t at = 0; at <= 32768; at += kPass) {
-    double ms = 0.0;
-    for (const auto& cache : caches) {
-      const auto start = Clock::now();
-      prefill.Forward(*cache, tokens, at, 1);
-      prefill.Synchronize();
-      ms = std::chrono::duration<double, std::milli>(Clock::now() - start)
-               .count();
-    }
-    if (at != 0 && at != 32768)
-      continue;
+  // The times do not depend on what the caches hold, so nothing fills them up
+  // to the depth.
+  for (const std::uint32_t at : {0U, 32768U}) {
+    const auto start = Clock::now();
+    prefill.Forward(*caches[0], tokens, at, 1);
+    prefill.Synchronize();
+    const double ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     const std::uint32_t end = at + kPass;
     std::printf("depth %u: prefill %.0f tok/s\n", end, kPass / ms * 1e3);
     std::printf("  forward ms by rows:");

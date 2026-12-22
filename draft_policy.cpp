@@ -8,24 +8,26 @@
 namespace gufo::models::muse_glimmer {
 namespace {
 
-/// Milliseconds of a forward by rows and of a draft by its sessions, on a
-/// Radeon 8060S at short depth with the INT4 weights (draft_probe bench, E25).
-constexpr std::array<double, 33> kForwardMs{
-    0.0,  67.0, 67.0, 67.2, 67.4, 67.8, 67.9, 68.0, 68.2, 69.0, 69.1,
-    69.0, 69.2, 69.8, 70.1, 69.9, 70.1, 84.3, 84.3, 84.4, 83.7, 83.9,
-    84.0, 84.2, 84.4, 85.0, 85.1, 85.2, 85.3, 85.6, 85.9, 85.9, 86.1};
-constexpr std::array<double, 9> kDraftMs{0.0,  11.1, 13.0, 16.9, 18.1,
-                                         21.8, 22.9, 27.4, 28.5};
-
-double DraftMs(std::size_t sessions) {
-  return kDraftMs[std::min(sessions, kDraftMs.size() - 1)];
-}
-
-double ForwardMs(std::size_t rows) {
-  return kForwardMs[std::min(rows, kForwardMs.size() - 1)];
+double At(std::span<const double> times, std::size_t i) {
+  return times[std::min(i, times.size() - 1)];
 }
 
 }  // namespace
+
+// Measured on a Radeon 8060S at short depth (draft_probe bench, E25).
+const DraftCosts kInt4Costs{
+    .forward_ms = {0.0,  67.0, 67.0, 67.2, 67.4, 67.8, 67.9, 68.0, 68.2,
+                   69.0, 69.1, 69.0, 69.2, 69.8, 70.1, 69.9, 70.1, 84.3,
+                   84.3, 84.4, 83.7, 83.9, 84.0, 84.2, 84.4, 85.0, 85.1,
+                   85.2, 85.3, 85.6, 85.9, 85.9, 86.1},
+    .draft_ms = {0.0, 11.1, 13.0, 16.9, 18.1, 21.8, 22.9, 27.4, 28.5}};
+const DraftCosts kGgufCosts{
+    .forward_ms = {0.0,   75.8,  75.6,  75.9,  76.3,  77.0,  77.4,
+                   77.8,  78.1,  79.1,  79.6,  79.9,  80.1,  80.7,
+                   81.0,  81.3,  81.4,  99.6,  99.5,  100.5, 100.7,
+                   102.2, 102.4, 103.1, 103.3, 110.5, 110.9, 110.4,
+                   110.8, 114.2, 114.7, 115.2, 115.5},
+    .draft_ms = {0.0, 12.3, 18.9, 31.7, 36.7, 44.0, 48.9, 56.5, 59.5}};
 
 DraftChain WalkLattice(std::span<const std::int32_t> candidates,
                        std::span<const float> scores, std::size_t drafts,
@@ -113,7 +115,8 @@ void DraftCalibration::Observe(float confidence, bool accepted) {
 
 std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
                                       const DraftCalibration& calibration,
-                                      std::size_t max_rows) {
+                                      std::size_t max_rows,
+                                      const DraftCosts& costs) {
   std::vector<std::size_t> widths(chains.size());
   std::vector<std::size_t> best = widths;
   std::vector<double> reach(chains.size());
@@ -124,10 +127,10 @@ std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
                : -1.0;
   };
   std::ranges::fill(reach, 1.0);
-  const double spent = DraftMs(chains.size());
+  const double spent = At(costs.draft_ms, chains.size());
   std::size_t rows = chains.size();
   auto expected = static_cast<double>(rows);
-  double best_rate = expected / (spent + ForwardMs(rows));
+  double best_rate = expected / (spent + At(costs.forward_ms, rows));
   while (rows < max_rows) {
     std::size_t pick = 0;
     for (std::size_t i = 1; i < chains.size(); ++i) {
@@ -141,7 +144,7 @@ std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
     ++widths[pick];
     ++rows;
     expected += gain;
-    const double rate = expected / (spent + ForwardMs(rows));
+    const double rate = expected / (spent + At(costs.forward_ms, rows));
     if (rate > best_rate) {
       best_rate = rate;
       best = widths;
@@ -158,10 +161,11 @@ bool DraftBackoff::Draft() {
 }
 
 void DraftBackoff::Observe(std::size_t tokens, std::size_t sessions,
-                           std::size_t rows) {
+                           std::size_t rows, const DraftCosts& costs) {
   // The tokens plain steps would have given in the same time.
   tokens_ += static_cast<double>(tokens);
-  plain_ += (DraftMs(sessions) + ForwardMs(rows)) / ForwardMs(sessions);
+  plain_ += (At(costs.draft_ms, sessions) + At(costs.forward_ms, rows)) /
+            At(costs.forward_ms, sessions);
   if (++cycles_ < 8)
     return;
   penalty_ = tokens_ < plain_ ? std::clamp(2 * penalty_, 8, 64) : 0;

@@ -84,12 +84,10 @@ public:
     Session* session;
     std::span<const std::int32_t> tokens;
   };
-  /// Most tokens of one Verify. The packed INT4 products give a row the same
-  /// bits in either kernel; those of GGUF only up to kMaxGemvRows rows.
-  [[nodiscard]] std::uint32_t MaxVerifyRows() const {
-    return VerifyRows(*model_);
-  }
-  /// Evaluates each session's next tokens, MaxVerifyRows in all, and leaves
+  /// Most tokens of one Verify. The wide products give a row the bits of the
+  /// narrow ones.
+  static constexpr std::uint32_t kMaxVerifyRows = 2 * rocm::kMaxGemvRows;
+  /// Evaluates each session's next tokens, kMaxVerifyRows in all, and leaves
   /// the sessions where they were. Each row's logits are exactly those of
   /// decoding the tokens one at a time.
   void Verify(std::span<const Sequence> sequences);
@@ -127,10 +125,6 @@ public:
   }
 
 private:
-  static std::uint32_t VerifyRows(const rocm::DeviceModel& model) {
-    return model.config.qat_rounding ? 2 * rocm::kMaxGemvRows
-                                     : rocm::kMaxGemvRows;
-  }
   static void Announce(Session& session, std::uint32_t rows);
 
   std::unique_ptr<rocm::DeviceModel> model_;

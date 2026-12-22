@@ -20,6 +20,18 @@ to E12.
 
 Code beside prose: 74.8 and 24.3 tok/s, against 14.9 each without drafting.
 
+## Requests at once
+
+`tools/bench_batch.py`, December 22, 2026 (E25): tok/s of all requests together,
+greedy, with DFlash2, prompts of about 30 tokens, one run each. Replies are the
+same at every width. [Output](artifacts/2026-12-22-batch/)
+
+| At once | INT4 code | INT4 prose | `UD-IQ4_XS` code | `UD-IQ4_XS` prose |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 41.8 | 23.5 | 25.1 | 16.5 |
+| 4 | 98.3 | 67.7 | 46.7 | 36.8 |
+| 8 | 122.6 | 78.6 | 57.6 | 51.3 |
+
 ## Text model
 
 `muse_glimmer_gpu_probe`, without drafting:

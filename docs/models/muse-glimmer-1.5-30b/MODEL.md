@@ -69,7 +69,7 @@ nothing but evaluating them again.
 | Reading and checking the model's files | `config`, `tensor_files`, `weights`, `draft_weights` |
 | Text to tokens | `tokenizer`, `pretokenizer`, `unicode*` |
 | Messages to a prompt; the model's output to reasoning, answers and tool calls | `chat_template`, `output_stream` |
-| INT4 × INT8 products, up to 16 rows and for prefill | `hip/packed_gemv`, `hip/packed_gemm` |
+| INT4 × INT8 products, up to 16 rows and for more | `hip/packed_gemv`, `hip/packed_gemm` |
 | The other kernels of a layer | `hip/attention`, `hip/attend`, `hip/layers` |
 | Running the layers on a stream; KV caches | `hip/executor` |
 | DFlash2 drafter, draft width policy | `hip/draft_*`, `hip/drafter`, `draft_policy` |
@@ -84,7 +84,7 @@ rows are stored together, then the next 256 columns of the same rows, so that a
 block of a product reads one stream (`GroupRows`, E8).
 
 Two executors share the weights, one for prefill passes of 2,048 rows and one
-for up to 16 rows, so other requests keep decoding between the layers of a long
+for up to 32 rows, 16 of a session, so other requests keep decoding between the layers of a long
 prefill.
 
 ## Drafting
@@ -183,9 +183,9 @@ padding is never attended to.
 files. The text reference applies the trained rounding, which is the model Meta
 released; it can be turned off. Gates for a kernel change:
 
-- Up to 16 rows, a row's logits do not depend on the batch, on its width or on
-  what unused memory holds, to the last bit (`muse_glimmer_draft_probe ...
-  exact`). Drafting relies on it.
+- With up to 16 rows of a session, a row's logits do not depend on the batch, on
+  its width or on what unused memory holds, to the last bit
+  (`muse_glimmer_draft_probe ... exact`). Drafting relies on it.
 - Greedy and seeded replies are identical with and without drafting
   (`tools/check_serving.py ... drafting`).
 - Mean KL and perplexity against transformers no worse than in

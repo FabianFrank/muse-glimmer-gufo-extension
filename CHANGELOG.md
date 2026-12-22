@@ -3,6 +3,22 @@
 Notable user-facing changes are recorded here. Versions follow `version` in
 [extension.json](extension.json).
 
+## Unreleased
+
+### Bug fixes
+
+* **serving:** more than four requests decoding together no longer fail with
+  "cannot decode a step with a pending token".
+
+### Performance
+
+* **serving:** requests that decode together verify up to 32 tokens in a forward
+  instead of 16 and draft in one pass. Four at once with DFlash2: 21% (code) and
+  28% (prose) more tokens per second with Meta's INT4, 9% and 7% with
+  `UD-IQ4_XS`.
+* **prefill:** a prompt's last rows no longer cost a whole block of 128: 17 rows
+  take 80 ms instead of 158 with Meta's INT4.
+
 ## 0.2.0 (2026-12-21)
 
 Built on Gufo `v0.44.0` (`6162ae2`, API 0.3.122); needs extension API 0.3.116

@@ -1,0 +1,7 @@
+code, 1 at once: 25.1 tok/s in all
+code, 4 at once: 46.7 tok/s in all
+code, 8 at once: 57.6 tok/s in all
+prose, 1 at once: 16.5 tok/s in all
+prose, 4 at once: 36.8 tok/s in all
+prose, 8 at once: 51.3 tok/s in all
+16 of 16 prompts: one reply at every width

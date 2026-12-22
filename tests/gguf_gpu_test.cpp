@@ -232,6 +232,16 @@ void TestProjections() {
     // Its rows have the bits of the narrow kernels'.
     CHECK(std::memcmp(full.data(), batch16.data(),
                       batch16.size() * sizeof(float)) == 0);
+    // As do those of two narrow tiles, the second one partly filled.
+    constexpr std::uint32_t kTwoTiles = rocm::kMaxGemvRows + 11;
+    static_assert(kTwoTiles < kPrefill);
+    std::vector<float> two(std::size_t{kTwoTiles} * kRows);
+    rocm::ProjectGgml(w, x_dev, y_dev, kTwoTiles, stream);
+    HipCheck(hipStreamSynchronize(stream));
+    HipCheck(hipMemcpy(two.data(), y_dev, two.size() * sizeof(float),
+                       hipMemcpyDeviceToHost));
+    CHECK(std::memcmp(two.data(), full.data(), two.size() * sizeof(float)) ==
+          0);
     for (std::size_t i = 0; i < full.size(); ++i) {
       const float diff = std::fabs(full[i] - ref[i]);
       const float tol = abs_tol + rel_tol * std::fabs(ref[i]);

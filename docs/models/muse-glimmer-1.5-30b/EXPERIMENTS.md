@@ -29,6 +29,7 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E22 | Reduced draft LM head (first 98,304 BPE rows + 256 special rows, no session table) | draft 10.9 → 9.5 ms, but missed tokens hurt net served tok/s (JSON schema 88.1 → 74.1, code sampled 58.4 → 55.7) | rejected |
 | E23 | Deterministic split-K reduction in `BrainKernel` and updated `draft_policy.cpp` costs | removes FP32 `atomicAdd` jitter at same draft latency (11.2 ms trace); `draft_policy` updated to E15–E21 timings | retained |
 | E24 | Prompt lookup speculation (`<gufo/ext/prompt_lookup.hpp>`) before DFlash2 | file-edit +8.0% greedy / +12.3% sampled with drafter (+601% / +551% without); C++ refactor +2.8% / +4.8%; all replies identical | retained |
+| E25 | 32 shared rows and drafts of eight sessions in one pass | four requests at once: INT4 code 81.0 → 98.3, prose 53.1 → 67.7 tok/s; `UD-IQ4_XS` 42.8 → 46.7 and 34.3 → 36.8; more than four no longer fail | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -590,3 +591,53 @@ across all 4 arms):
 All 13 `muse_glimmer` tests (including packed INT4 KV bit-exactness in
 `attention_test`) and `check_serving.py` `drafting`, `cache`, and `chat` suites
 pass.
+
+## E25: 32 shared rows and drafts of eight sessions in one pass
+
+December 22, 2026. Requests that decode together shared the 16 rows of one
+forward, so four of them verified three drafts each, and drafted at most four at
+a time, with a pass of the drafter's products per session.
+
+**A row has the same bits in the narrow and the wide products.** The comments
+said they add in another order. They do not: `projection_test` and
+`gguf_gpu_test` now compare them, for the packed INT4 format and all eleven GGUF
+formats. So a forward may have 32 rows, at most 16 of one session, whose
+attention stays on the narrow path.
+
+**An almost empty prefill block cost a whole one.** `GemmKernel` multiplied all
+128 rows of its last block. It now leaves out empty tiles of 16 and deals the
+others to both halves of its waves. The GGUF kernels got the same, but still took
+163 ms for 17 rows, so there the narrow kernels take a second tile instead.
+
+Milliseconds, `muse_glimmer_draft_probe ... bench` at depth 2,048; "before" for 17
+and 32 rows is `muse_glimmer_gpu_probe`, without the drafter's context:
+
+| | INT4 before | INT4 | `UD-IQ4_XS` before | `UD-IQ4_XS` |
+| --- | ---: | ---: | ---: | ---: |
+| 16 rows | 70.0 | 70.1 | 81.5 | 81.4 |
+| 17 rows | 158 | 84.3 | 248 | 99.6 |
+| 32 rows | 159 | 86.1 | 250 | 115.5 |
+| Draft, 1 session | 10.9 | 11.1 | 12.3 | 12.3 |
+| Draft, 4 sessions | 44 (computed) | 18.1 | not measured | 36.7 |
+| Draft, 8 sessions | 87 (computed) | 28.5 | not measured | 59.5 |
+
+`tools/bench_batch.py` with DFlash2, greedy, tok/s of all requests together, from
+sending them to the last reply; 128 tokens each (INT4) or 96 (`UD-IQ4_XS`), one
+run per arm, 0.2.0 → E25. Every reply is the same in both builds and at every
+width:
+
+| At once | INT4 code | INT4 prose | `UD-IQ4_XS` code | `UD-IQ4_XS` prose |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 41.2 → 41.8 | 23.3 → 23.5 | 24.8 → 25.1 | 16.3 → 16.5 |
+| 2 | 63.3 → 68.8 | 38.2 → 41.7 | | |
+| 4 | 81.0 → 98.3 | 53.1 → 67.7 | 42.8 → 46.7 | 34.3 → 36.8 |
+| 8 | failed → 122.6 | 78.6 | 57.6 | 51.3 |
+
+For the last three only E25 was run.
+
+**More than four at once failed.** The runner offered batches of eight but
+multi-token steps of four. As requests came and went across four, Gufo's
+scheduler changed between its two decode paths with a token pending, and
+requests ended with HTTP 500 ("cannot decode a step with a pending token"), with
+and without the drafter. Both limits are now eight. The scheduler still does this
+for a runner whose limits differ.

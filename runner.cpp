@@ -671,6 +671,9 @@ private:
     return budget.forced.front();
   }
 
+  [[nodiscard]] const DraftCosts& Costs() const {
+    return engine_->config().qat_rounding ? kInt4Costs : kGgufCosts;
+  }
   /// One step of up to kMaxDraftSessions requests. Each emits the token its
   /// logits select, drafts after it, and keeps the drafts its own sampler
   /// selects from the verified logits: the tokens and draws of plain decoding.
@@ -717,7 +720,7 @@ private:
     // Prompt lookup first (skips the drafter when a copy matches), then draft.
     std::vector<Lane*> drafting;
     std::vector<Engine::DraftRequest> requests;
-    std::size_t budget_rows = engine_->MaxVerifyRows() - lanes.size();
+    std::size_t budget_rows = Engine::kMaxVerifyRows - lanes.size();
     for (Lane& lane : lanes) {
       const Session& session = lane.state->session();
       const bool can_spec =
@@ -796,7 +799,7 @@ private:
         return lane->sampler.config().temperature > 0.0F;
       });
       const auto widths = ChooseWidths(chains, calibration_[sampled ? 1 : 0],
-                                       budget_rows + chains.size());
+                                       budget_rows + chains.size(), Costs());
       for (std::size_t i = 0; i < drafting.size(); ++i) {
         Lane& lane = *drafting[i];
         lane.chain = std::move(chains[i]);
@@ -834,7 +837,7 @@ private:
         continue;
       }
       if (!lane.chain.tokens.empty())
-        lane.state->backoff.Observe(kept, drafting.size(), rows);
+        lane.state->backoff.Observe(kept, drafting.size(), rows, Costs());
       if (lane.drafted == 0)
         continue;
       lane.step->draft_rounds = 1;
