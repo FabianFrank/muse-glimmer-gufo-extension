@@ -22,7 +22,10 @@ constexpr int kActChunks = kStage / 16;
 static_assert(kRows <= kBlock && kTokens * kActChunks == kBlock);
 
 /// Block (row group, token tile) computes that group of weight rows for tokens
-/// [token0, +128). Each wave holds 32 rows by 64 tokens.
+/// [token0, +128). Each wave holds 32 rows by 64 tokens. `kPartial` leaves out
+/// the 16-token tiles past the batch, and deals the others to the two waves of
+/// the same rows in turn.
+template<bool kPartial>
 __launch_bounds__(kBlock) __global__
     void GemmKernel(Parts parts, const uint4* __restrict__ x,
                     const float* __restrict__ x_sums,
@@ -60,8 +63,12 @@ __launch_bounds__(kBlock) __global__
   const int half = lane >> 4;
   const int wave = tid >> 5;
   const int wave_row = (wave >> 1) * kRowTiles * 16;
-  const int wave_tok = (wave & 1) * kTokTiles * 16;
+  // The wave's token tile j starts at wave_tok + j * tok_step.
+  constexpr int tok_step = kPartial ? 32 : 16;
+  const int wave_tok = (wave & 1) * (kPartial ? 16 : kTokTiles * 16);
   const int groups = cols / 256;
+  const int live_tiles =
+      kPartial ? (batch - token0 - wave_tok + tok_step - 1) >> 5 : kTokTiles;
 
   // This thread's share of the next stage. Rows past the end repeat the last
   // one; their results are not stored.
@@ -147,7 +154,9 @@ __launch_bounds__(kBlock) __global__
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
-        const int token = wave_tok + j * 16 + sub;
+        if (kPartial && j >= live_tiles)
+          break;
+        const int token = wave_tok + j * tok_step + sub;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const uint4 q = s_acts[s & 1][token][h];
@@ -163,7 +172,7 @@ __launch_bounds__(kBlock) __global__
     float token_sum[kTokTiles];
 #pragma unroll
     for (int j = 0; j < kTokTiles; ++j)
-      token_sum[j] = s_sum[g & 1][wave_tok + j * 16 + sub];
+      token_sum[j] = s_sum[g & 1][wave_tok + j * tok_step + sub];
 #pragma unroll
     for (int i = 0; i < kRowTiles; ++i) {
 #pragma unroll
@@ -189,7 +198,7 @@ __launch_bounds__(kBlock) __global__
       float (*out)[kPad] = smem.out[wave >> 1];
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
-        const int token = token0 + wave_tok + j * 16;
+        const int token = token0 + wave_tok + j * tok_step;
         const float x_scale =
             token + sub < batch ? x_scales[token + sub] : 0.0F;
 #pragma unroll
@@ -221,12 +230,27 @@ bool LaunchPackedGemm(std::span<const Projection> projections,
   std::uint32_t row_blocks = 0;
   if (rows == 0 || sweep == 0 || !Collect(projections, &parts, &row_blocks))
     return false;
-  const std::uint32_t tok_blocks = (rows + kTokens - 1) / kTokens;
-  GemmKernel<<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
-      parts, reinterpret_cast<const uint4*>(x.codes), x.sums, x.scale,
-      static_cast<int>(projections[0].w.cols), static_cast<int>(rows),
-      static_cast<int>(row_blocks), static_cast<int>(tok_blocks),
-      static_cast<int>(std::min(sweep, tok_blocks)));
+  const auto launch = [&]<bool kPartial>(std::uint32_t first,
+                                         std::uint32_t count) {
+    Parts some = parts;
+    for (auto& part : some.at)
+      part.y += std::size_t{first} * part.rows;
+    const std::size_t cols = projections[0].w.cols;
+    const std::uint32_t tok_blocks = (count + kTokens - 1) / kTokens;
+    GemmKernel<kPartial>
+        <<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
+            some,
+            reinterpret_cast<const uint4*>(x.codes) + first * (cols / 16),
+            x.sums + first * (cols / kGroup), x.scale + first,
+            static_cast<int>(cols), static_cast<int>(count),
+            static_cast<int>(row_blocks), static_cast<int>(tok_blocks),
+            static_cast<int>(std::min(sweep, tok_blocks)));
+  };
+  const std::uint32_t whole = rows / kTokens * kTokens;
+  if (whole != 0)
+    launch.template operator()<false>(0, whole);
+  if (whole != rows)
+    launch.template operator()<true>(whole, rows - whole);
   CheckLaunch("PackedGemm");
   return true;
 }
