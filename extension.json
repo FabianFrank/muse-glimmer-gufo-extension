@@ -6,7 +6,7 @@
   "entry": "muse_glimmer_register",
   "registration_target": "gufo_muse_glimmer",
   "depends": [],
-  "platforms": ["linux"],
+  "platforms": ["linux", "windows"],
   "providers": [
     {
       "id": "muse-glimmer",

@@ -42,14 +42,16 @@ if(TARGET gufo_muse_glimmer_hip)
   # A projection's rows must round the same at every batch width, so it keeps
   # strict floating-point semantics. The INT8 codes and the KV grid divide, so
   # the division and the square root are named as correctly rounded: that is
-  # clang's default, and the CPU reference depends on it.
+  # clang's default, and the CPU reference depends on it. clang-cl ignores
+  # these options without the prefix.
   gufo_extension_hip_sources(gufo_muse_glimmer_hip
     SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp
       hip/ggml_gemv.hip.cpp hip/layers.hip.cpp
       hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
       vision/kernels.hip.cpp
-    OPTIONS -O3 -fno-fast-math -ffp-contract=off
-      -fhip-fp32-correctly-rounded-divide-sqrt
+    OPTIONS ${GUFO_CLANG_OPTION}-O3 ${GUFO_CLANG_OPTION}-fno-fast-math
+      ${GUFO_CLANG_OPTION}-ffp-contract=off
+      ${GUFO_CLANG_OPTION}-fhip-fp32-correctly-rounded-divide-sqrt
       -Wno-unused-command-line-argument)
   target_include_directories(gufo_muse_glimmer_hip PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
@@ -76,10 +78,18 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime
 )
 if(TARGET gufo_muse_glimmer_reference)
-  find_package(OpenMP REQUIRED)
   target_compile_options(gufo_muse_glimmer_reference PRIVATE
-    -O3 -mavx2 -mfma -mf16c)
-  target_link_libraries(gufo_muse_glimmer_reference PRIVATE OpenMP::OpenMP_CXX)
+    ${GUFO_CLANG_OPTION}-O3 -mavx2 -mfma -mf16c)
+  if(MSVC)
+    # CMake's package passes -Xclang, which Gufo does not accept from an
+    # external extension. clang-cl names the runtime library in the object.
+    target_compile_options(gufo_muse_glimmer_reference PRIVATE
+      ${GUFO_CLANG_OPTION}-fopenmp)
+  else()
+    find_package(OpenMP REQUIRED)
+    target_link_libraries(gufo_muse_glimmer_reference PRIVATE
+      OpenMP::OpenMP_CXX)
+  endif()
 endif()
 
 if(BUILD_TESTING AND NOT TARGET muse_glimmer_tests)

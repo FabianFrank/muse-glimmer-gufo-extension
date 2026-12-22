@@ -11,7 +11,8 @@
 namespace gufo::models::muse_glimmer::test {
 
 inline json::Value LoadFixture(const std::string& name) {
-  std::ifstream file(std::string(MUSE_GLIMMER_FIXTURES) + "/" + name);
+  std::ifstream file(std::string(MUSE_GLIMMER_FIXTURES) + "/" + name,
+                     std::ios::binary);
   CHECK(file);
   return json::parse(std::string(std::istreambuf_iterator<char>(file), {}));
 }
