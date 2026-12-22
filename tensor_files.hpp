@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_MUSE_GLIMMER_TENSOR_FILES_HPP_
 #define GUFO_MODELS_MUSE_GLIMMER_TENSOR_FILES_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <gufo/ext/platform/mapped_file.hpp>
@@ -42,6 +43,13 @@ private:
   };
   std::unordered_map<std::string, Entry> entries_;
 };
+
+/// Lets go of file pages that were copied to the GPU. Windows counts every page
+/// read from a mapped file as in use until memory runs out, so a load would
+/// need room for the weights twice. It keeps the contents of any page. Does
+/// nothing on Linux, where the same call would drop those of memory that no
+/// file backs.
+void ReleaseCopied(const void* data, std::size_t bytes) noexcept;
 
 }  // namespace gufo::models::muse_glimmer
 

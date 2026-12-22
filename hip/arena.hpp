@@ -15,6 +15,7 @@
 
 #include "hip/ggml_gemv.hpp"
 #include "hip/layers.hpp"
+#include "tensor_files.hpp"
 #include "weights.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -57,8 +58,10 @@ public:
   const void* Add(const void* source, std::size_t bytes) {
     std::uint8_t* at = base_ == nullptr ? nullptr : base_ + size_;
     size_ += (bytes + 255) / 256 * 256;
-    if (at != nullptr)
+    if (at != nullptr) {
       Check(hipMemcpy(at, source, bytes, hipMemcpyHostToDevice));
+      ReleaseCopied(source, bytes);
+    }
     return at;
   }
   DeviceMatrix Add(const PackedMatrix& m) {
@@ -118,6 +121,7 @@ public:
                           hipMemcpyHostToDevice));
           Check(hipMemcpy(h_at + first * h_row, hdr_stage.data(), rows * h_row,
                           hipMemcpyHostToDevice));
+          ReleaseCopied(m.data + first * row_bytes, rows * row_bytes);
         }
       }
       out.data = p_at;
@@ -176,6 +180,7 @@ public:
       }
       Check(hipMemcpy(at + first * row, stage_.data(), rows * row,
                       hipMemcpyHostToDevice));
+      ReleaseCopied(source + first * row, rows * row);
     }
     return at;
   }
