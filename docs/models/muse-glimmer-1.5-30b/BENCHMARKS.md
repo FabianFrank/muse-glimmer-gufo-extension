@@ -22,15 +22,16 @@ Code beside prose: 74.8 and 24.3 tok/s, against 14.9 each without drafting.
 
 ## Requests at once
 
-`tools/bench_batch.py`, December 22, 2026 (E25): tok/s of all requests together,
-greedy, with DFlash2, prompts of about 30 tokens, one run each. Replies are the
+`tools/bench_batch.py`, December 22, 2026 (E26, Gufo `6162ae2b`): tok/s of all requests together,
+greedy, with DFlash2, prompts of about 170 tokens; INT4 one run,
+`UD-IQ4_XS` the mean of two. Replies are the
 same at every width. [Output](artifacts/2026-12-22-batch/)
 
 | At once | INT4 code | INT4 prose | `UD-IQ4_XS` code | `UD-IQ4_XS` prose |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 41.8 | 23.5 | 25.1 | 16.5 |
-| 4 | 98.3 | 67.7 | 46.7 | 36.8 |
-| 8 | 122.6 | 78.6 | 57.6 | 51.3 |
+| 1 | 41.7 | 23.5 | 25.2 | 16.5 |
+| 4 | 98.2 | 67.7 | 50.0 | 39.0 |
+| 8 | 125.0 | 80.9 | 62.4 | 52.8 |
 
 ## Text model
 

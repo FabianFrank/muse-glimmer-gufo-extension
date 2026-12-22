@@ -1,6 +1,7 @@
 #include "hip/ggml_gemv.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <mutex>
@@ -616,11 +617,22 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-/// Fast INT8-WMMA small-batch kernel (1..16 rows) for Q4_K and Q5_K.
+/// A thread's next piece of an activation row. Two of these stay in registers
+/// where an array of two went to scratch memory.
+struct StagedRow {
+  uint4 codes;
+  float scale;
+  float sum;
+};
+
+/// Fast INT8-WMMA small-batch kernel (1..16 rows, or 17..32 as two tiles that
+/// share the weights in registers) for Q4_K and Q5_K. The two-tile kernels keep
+/// to 192 VGPRs and 32 KB of LDS, so that four blocks fit a WGP, not three.
 /// Reads split 16-byte headers (`meta`, loaded cooperatively by tid < 128) and
 /// 128- or 160-byte payloads (`data`, software-pipelined into VGPRs).
 template<bool kQ5K, std::uint32_t kTiles>
 __global__ void __launch_bounds__(kThreads)
+    __attribute__((amdgpu_num_vgpr(192)))
     GemvQ45KInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows) {
   constexpr std::uint32_t kTile = 16;
@@ -630,7 +642,7 @@ __global__ void __launch_bounds__(kThreads)
   __shared__ uint4 s_xq[2][kTiles * kTile][16];
   __shared__ float s_xs[2][kTiles * kTile][8];
   __shared__ float s_xsum[2][kTiles * kTile][8];
-  __shared__ float2 s_sm[2][kRowGroup][8];
+  __shared__ float2 s_sm[kWaves][kTile][8];  // of the current group
   const auto bank = [](std::uint32_t row, std::uint32_t chunk) {
     return chunk ^ (row & 7U);
   };
@@ -670,59 +682,39 @@ __global__ void __launch_bounds__(kThreads)
     }
   }
 
-  uint4 x_next[kTiles] = {};
-  float xs_next[kTiles] = {};
-  float xsum_next[kTiles] = {};
+  StagedRow next_low{};
+  StagedRow next_high{};
+  const auto each_tile = [&](const auto& run) {
+    run(x_r, next_low);
+    if constexpr (kTiles == 2)
+      run(kTile + x_r, next_high);
+  };
   uint4 hdr_next = make_uint4(0, 0, 0, 0);
   const auto fetch_stage = [&](std::uint32_t g) {
-#pragma unroll
-    for (std::uint32_t t = 0; t < kTiles; ++t) {
-      const std::uint32_t r = t * kTile + x_r;
+    each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
         const std::size_t sb_idx =
             std::size_t{r} * sbs_per_row + std::size_t{g} * 8 + x_sb;
-        x_next[t] =
+        next.codes =
             *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + x_h * 4);
         if (x_h == 0) {
-          xs_next[t] = xq.scales[sb_idx];
-          xsum_next[t] = xq.sums[sb_idx];
+          next.scale = xq.scales[sb_idx];
+          next.sum = xq.sums[sb_idx];
         }
       }
-    }
-    if (tid < grp.tall)
-      hdr_next = meta_vecs[std::size_t{g} * grp.tall + tid];
+    });
   };
   const auto commit_stage = [&](std::uint32_t g) {
     const std::uint32_t st = g & 1U;
-#pragma unroll
-    for (std::uint32_t t = 0; t < kTiles; ++t) {
-      const std::uint32_t r = t * kTile + x_r;
+    each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
-        s_xq[st][r][bank(r, x_c)] = x_next[t];
+        s_xq[st][r][bank(r, x_c)] = next.codes;
         if (x_h == 0) {
-          s_xs[st][r][x_sb] = xs_next[t];
-          s_xsum[st][r][x_sb] = xsum_next[t];
+          s_xs[st][r][x_sb] = next.scale;
+          s_xsum[st][r][x_sb] = next.sum;
         }
       }
-    }
-    if (tid < kRowGroup) {
-      if (tid < grp.tall) {
-        std::uint8_t hdr[16];
-        __builtin_memcpy(hdr, &hdr_next, 16);
-        const float d = Half(Load16(hdr));
-        const float dmin = Half(Load16(hdr + 2));
-#pragma unroll
-        for (std::uint32_t s = 0; s < 8; ++s) {
-          float sc, m;
-          ScaleMin(hdr + 4, s, &sc, &m);
-          s_sm[st][tid][s] = make_float2(d * sc, -dmin * m);
-        }
-      } else {
-#pragma unroll
-        for (std::uint32_t s = 0; s < 8; ++s)
-          s_sm[st][tid][s] = make_float2(0.0F, 0.0F);
-      }
-    }
+    });
   };
 
   uint4 blk_next[kBlockVecs];
@@ -731,6 +723,8 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (std::uint32_t v = 0; v < kBlockVecs; ++v)
       blk_next[v] = live ? w_vecs[base + v] : make_uint4(0, 0, 0, 0);
+    if (live && half == 0)
+      hdr_next = meta_vecs[std::size_t{g} * grp.tall + w_local];
   };
 
   float total[kTiles][8] = {};
@@ -745,6 +739,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (std::uint32_t v = 0; v < kBlockVecs; ++v)
       now[v] = blk_next[v];
+    const uint4 hdr_now = hdr_next;
     if (g + 1 < groups)
       fetch_blk(g + 1);
     __syncthreads();
@@ -752,6 +747,19 @@ __global__ void __launch_bounds__(kThreads)
       commit_stage(g + 1);
     if (g + 2 < groups)
       fetch_stage(g + 2);
+    if (half == 0) {
+      std::uint8_t hdr[16];
+      __builtin_memcpy(hdr, &hdr_now, 16);
+      const float d = Half(Load16(hdr));
+      const float dmin = Half(Load16(hdr + 2));
+#pragma unroll
+      for (std::uint32_t sb = 0; sb < 8; ++sb) {
+        float sc, m;
+        ScaleMin(hdr + 4, sb, &sc, &m);
+        s_sm[wave][sub][sb] = make_float2(d * sc, -dmin * m);
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_sched_barrier(0);
 
     const std::uint32_t st = g & 1U;
@@ -803,7 +811,7 @@ __global__ void __launch_bounds__(kThreads)
           const float xsum = s_xsum[st][row][sb];
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
-            const float2 sm = s_sm[st][w_base + 2 * i + half][sb];
+            const float2 sm = s_sm[wave][2 * i + half][sb];
             total[t][i] = fmaf(static_cast<float>(sum[i]) * xs, sm.x,
                                fmaf(xsum, sm.y, total[t][i]));
           }
@@ -1035,6 +1043,7 @@ struct Iq3sHalfRaw {
 
 template<std::uint32_t kTiles>
 __global__ void __launch_bounds__(kThreads)
+    __attribute__((amdgpu_num_vgpr(192)))
     GemvIQ3SInt8Kernel(GgmlParts parts, Q8Activations xq, std::uint32_t cols,
                        std::uint32_t rows) {
   constexpr std::uint32_t kTile = 16;
@@ -1073,33 +1082,34 @@ __global__ void __launch_bounds__(kThreads)
     }
   }
 
-  uint4 x_next[kTiles] = {};
-  float xs_next[kTiles] = {};
+  StagedRow next_low{};
+  StagedRow next_high{};
+  const auto each_tile = [&](const auto& run) {
+    run(x_r, next_low);
+    if constexpr (kTiles == 2)
+      run(kTile + x_r, next_high);
+  };
   const auto fetch_x = [&](std::uint32_t g) {
-#pragma unroll
-    for (std::uint32_t t = 0; t < kTiles; ++t) {
-      const std::uint32_t r = t * kTile + x_r;
+    each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
         const std::size_t sb_idx =
             std::size_t{r} * sbs_per_row + std::size_t{g} * 8 + x_sb;
-        x_next[t] =
+        next.codes =
             *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + x_h * 4);
         if (x_h == 0)
-          xs_next[t] = xq.scales[sb_idx];
+          next.scale = xq.scales[sb_idx];
       }
-    }
+    });
   };
   const auto commit_x = [&](std::uint32_t g) {
     const std::uint32_t st = g & 1U;
-#pragma unroll
-    for (std::uint32_t t = 0; t < kTiles; ++t) {
-      const std::uint32_t r = t * kTile + x_r;
+    each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
-        s_xq[st][r][bank(r, x_c)] = x_next[t];
+        s_xq[st][r][bank(r, x_c)] = next.codes;
         if (x_h == 0)
-          s_xs[st][r][x_sb] = xs_next[t];
+          s_xs[st][r][x_sb] = next.scale;
       }
-    }
+    });
   };
 
   Iq3sHalfRaw h_next{};
@@ -1439,36 +1449,37 @@ __global__ void __launch_bounds__(kThreads)
     }
   }
 
-  uint4 x_next[kTiles] = {};
-  float xs_next[kTiles] = {};
+  StagedRow next_low{};
+  StagedRow next_high{};
+  const auto each_tile = [&](const auto& run) {
+    run(x_r, next_low);
+    if constexpr (kTiles == 2)
+      run(kTile + x_r, next_high);
+  };
   const auto fetch_x = [&](std::uint32_t g) {
-#pragma unroll
-    for (std::uint32_t t = 0; t < kTiles; ++t) {
-      const std::uint32_t r = t * kTile + x_r;
+    each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
         const std::size_t sb_idx =
             std::size_t{r} * sbs_per_row + std::size_t{g} * 8 + x_sb;
-        x_next[t] =
+        next.codes =
             *reinterpret_cast<const uint4*>(xq.codes + sb_idx * 8 + x_h * 4);
         if (x_h == 0)
-          xs_next[t] = xq.scales[sb_idx];
+          next.scale = xq.scales[sb_idx];
       }
-    }
+    });
   };
   const auto commit_x = [&](std::uint32_t g) {
     const std::uint32_t st = g & 1U;
-#pragma unroll
-    for (std::uint32_t t = 0; t < kTiles; ++t) {
-      const std::uint32_t r = t * kTile + x_r;
+    each_tile([&](std::uint32_t r, StagedRow& next) {
       if (r < rows) {
-        s_xq[st][r][x_sb][x_h * 4 + 0] = x_next[t].x;
-        s_xq[st][r][x_sb][x_h * 4 + 1] = x_next[t].y;
-        s_xq[st][r][x_sb][x_h * 4 + 2] = x_next[t].z;
-        s_xq[st][r][x_sb][x_h * 4 + 3] = x_next[t].w;
+        s_xq[st][r][x_sb][x_h * 4 + 0] = next.codes.x;
+        s_xq[st][r][x_sb][x_h * 4 + 1] = next.codes.y;
+        s_xq[st][r][x_sb][x_h * 4 + 2] = next.codes.z;
+        s_xq[st][r][x_sb][x_h * 4 + 3] = next.codes.w;
         if (x_h == 0)
-          s_xs[st][r][x_sb] = xs_next[t];
+          s_xs[st][r][x_sb] = next.scale;
       }
-    }
+    });
   };
 
   Q6kHalfRaw h_next{};
@@ -1979,6 +1990,26 @@ void ProjectGgml(std::span<const GgmlProjection> projections, const float* x,
     if (p.w.cols != cols)
       throw std::invalid_argument("muse_glimmer: mismatched projection width");
     any_q8 = any_q8 || UsesQ8Int8(p.w.kind);
+  }
+  // Two passes of the narrow kernels beat one of the prefill kernels, which
+  // read the weights less evenly.
+  constexpr std::uint32_t kNarrow = 2 * kMaxGemvRows;
+  if (rows > kNarrow && rows <= 2 * kNarrow) {
+    std::array<GgmlProjection, kMaxProjections> rest{};
+    for (std::size_t i = 0; i < projections.size(); ++i)
+      rest[i] = {
+          .w = projections[i].w,
+          .y = projections[i].y + std::size_t{kNarrow} * projections[i].w.rows};
+    Q8Activations after{};
+    if (prequantized != nullptr && prequantized->codes != nullptr)
+      after = {.codes = prequantized->codes + kNarrow * (cols / 4),
+               .scales = prequantized->scales + kNarrow * (cols / 32),
+               .sums = prequantized->sums + kNarrow * (cols / 32)};
+    ProjectGgml(projections, x, kNarrow, stream, prequantized);
+    ProjectGgml(std::span(rest).first(projections.size()),
+                x + std::size_t{kNarrow} * cols, rows - kNarrow, stream,
+                &after);
+    return;
   }
   Q8Scratch* scratch = nullptr;
   Q8Activations xq{};

@@ -183,12 +183,16 @@ void Drafter::Draft(std::span<const Request> requests) {
                               .scale = act_.scale + out},
                              kDrafts, hidden, stream_);
     } else {
-      ProjectGgml({{target_.glm_head, logits_ + out * c.vocab_size}},
-                  h_ + row * hidden, kDrafts, stream_);
+      Check(hipMemcpyAsync(y_ + out * hidden, h_ + row * hidden,
+                           std::size_t{kDrafts} * hidden * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_),
+            "packing rows");
     }
   }
   if (target_.config.qat_rounding)
     Project({{target_.lm_head, logits_}}, act_, blocks * kDrafts, stream_);
+  else
+    ProjectGgml({{target_.glm_head, logits_}}, y_, blocks * kDrafts, stream_);
   TopCandidates(logits_, candidates_, blocks * kDrafts, c.vocab_size, stream_,
                 gate_);
   ScoreCandidates({.logits = logits_,

@@ -6,7 +6,7 @@
 //   Times the target's forwards, with the drafter's context, and the blocks.
 // draft_probe MODEL_DIR DRAFT_DIR trace DEPTH
 //   For a kernel trace: after the context, two prompt passes, then 16 forwards
-//   of one token, of 8 and of 16, and 16 drafts, with pauses between them.
+//   of one token, of 8, 16 and 32, and 16 drafts, with pauses between them.
 // draft_probe MODEL_DIR DRAFT_DIR exact PROMPT...
 //   Whether forwards of several tokens give the bits of one token at a time.
 #include <algorithm>
@@ -187,11 +187,12 @@ void Trace(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
   constexpr std::uint32_t kPass = 2048;
   const std::uint32_t context = depth + 2 * kPass;
   rocm::Executor prefill(model, kPass, 1, context, &draft);
-  rocm::Executor decode(model, 16, 16, context, &draft);
+  rocm::Executor decode(model, 32, 32, context, &draft);
   rocm::Drafter drafter(model, draft, 1);
   std::string error;
   const auto cache = prefill.CreateCache(context, &error);
-  if (!cache)
+  const auto other = cache ? prefill.CreateCache(context, &error) : nullptr;
+  if (!other)
     throw std::runtime_error(error);
   std::vector<std::int32_t> tokens(kPass);
   for (std::size_t i = 0; i < tokens.size(); ++i)
@@ -220,6 +221,14 @@ void Trace(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
       (void)decode.ReadArgmax();
     });
   }
+  // Two sessions, since one has at most 16 rows.
+  const rocm::Executor::Run runs[] = {
+      {.cache = cache.get(), .rows = 16, .first_position = end},
+      {.cache = other.get(), .rows = 16, .first_position = end}};
+  phase("rows 32", 16, [&] {
+    (void)decode.Forward(runs, std::span(tokens).first(32), 32);
+    (void)decode.ReadArgmax();
+  });
   const rocm::Drafter::Request request{cache.get(), end, 1000};
   phase("draft", 16, [&] { drafter.Draft(std::span(&request, 1)); });
 }
