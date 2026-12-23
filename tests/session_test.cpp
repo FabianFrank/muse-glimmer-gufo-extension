@@ -326,6 +326,26 @@ void Run(const test::TinyModel& files, const test::TinyDraft* draft_files) {
     CHECK(batch[i]->logits == alone[i]);
   CHECK(guard.writes > 0);
 
+  // So does a Verify of more rows than one session may have.
+  constexpr std::size_t kEach = 10;
+  static_assert(3 * kEach > Engine::kMaxSessionRows);
+  std::vector<std::vector<float>> turns;
+  std::vector<Engine::Sequence> together;
+  for (cache::Slot* slot : {source.get(), target.get(), third.get()}) {
+    const auto checkpoint = copies.Capture(*slot, 64, true);
+    turns.push_back(decode(*slot, kEach));
+    copies.Restore(*slot, checkpoint, 64);
+    Session& s = session(*slot);
+    together.push_back({&s, std::span(tokens).subspan(s.position, kEach)});
+  }
+  engine->Verify(together);
+  for (std::size_t i = 0; i < turns.size(); ++i) {
+    const std::size_t vocab = turns[i].size() / kEach;
+    for (std::size_t t = 0; t < kEach; ++t)
+      CHECK(std::ranges::equal(engine->VerifiedLogits(i * kEach + t),
+                               std::span(turns[i]).subspan(t * vocab, vocab)));
+  }
+
   // Verifying several tokens equals decoding them, and drafting and rejected
   // tokens leave no trace.
   const auto lattice = [&](cache::Slot& slot) {

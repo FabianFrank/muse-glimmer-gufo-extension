@@ -11,11 +11,11 @@
 
 namespace gufo::models::muse_glimmer::rocm {
 
-/// y = x W^T for prefill batches and matrices of equal width. The same exact
-/// products as LaunchPackedGemv, added in another order, so the two differ in
-/// the last bits. `sweep` is the number of 128-token tiles
-/// a block of weight rows serves before the next block; it does not change
-/// the result. Returns false without launching for unsupported shapes.
+/// y = x W^T for prefill batches and matrices of equal width. A row
+/// gets the same bits as from LaunchPackedGemv. `sweep` is the number of
+/// 128-token tiles a block of weight rows serves before the next block; it does
+/// not change the result. Returns false without launching for unsupported
+/// shapes.
 [[nodiscard]] bool LaunchPackedGemm(std::span<const Projection> projections,
                                     const DeviceActivations& x,
                                     std::uint32_t rows, hipStream_t stream,

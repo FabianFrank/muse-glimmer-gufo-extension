@@ -1,7 +1,11 @@
 #ifndef GUFO_MODELS_MUSE_GLIMMER_TESTS_TINY_MODEL_HPP_
 #define GUFO_MODELS_MUSE_GLIMMER_TESTS_TINY_MODEL_HPP_
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstring>
@@ -31,13 +35,21 @@ inline constexpr const char* kTinyConfig = R"({
   }
 })";
 
+inline int ProcessId() {
+#ifdef _WIN32
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
+
 /// A temporary directory of random tensors, removed on destruction.
 class TinyFiles {
 public:
   explicit TinyFiles(unsigned seed) : random_(seed) {
     static int counter = 0;
     path = std::filesystem::temp_directory_path() /
-           ("muse_glimmer_test_" + std::to_string(::getpid()) + "_" +
+           ("muse_glimmer_test_" + std::to_string(ProcessId()) + "_" +
             std::to_string(counter++));
     std::filesystem::create_directories(path);
   }

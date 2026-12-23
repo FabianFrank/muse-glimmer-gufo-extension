@@ -47,11 +47,11 @@ struct EngineOptions {
 class Engine {
 public:
   static constexpr std::uint32_t kMaxBatch = 8;
-  /// Most tokens of one Verify, and the most drafts of one session in it.
-  static constexpr std::uint32_t kMaxVerifyRows = rocm::kMaxGemvRows;
+  /// Most tokens of one session in a Verify, and its most drafts.
+  static constexpr std::uint32_t kMaxSessionRows = rocm::kMaxGemvRows;
   static constexpr std::uint32_t kMaxDrafts = rocm::kDraftBlock - 1;
   /// Most sessions of one Draft.
-  static constexpr std::uint32_t kMaxDraftSessions = 4;
+  static constexpr std::uint32_t kMaxDraftSessions = kMaxBatch;
 
   /// `draft` may be null. Throws std::runtime_error when device memory runs
   /// out.
@@ -84,6 +84,9 @@ public:
     Session* session;
     std::span<const std::int32_t> tokens;
   };
+  /// Most tokens of one Verify. The wide products give a row the bits of the
+  /// narrow ones.
+  static constexpr std::uint32_t kMaxVerifyRows = 2 * rocm::kMaxGemvRows;
   /// Evaluates each session's next tokens, kMaxVerifyRows in all, and leaves
   /// the sessions where they were. Each row's logits are exactly those of
   /// decoding the tokens one at a time.

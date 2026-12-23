@@ -29,6 +29,8 @@ One section per experiment, kept or not. Measurements are on Strix Halo
 | E22 | Reduced draft LM head (first 98,304 BPE rows + 256 special rows, no session table) | draft 10.9 → 9.5 ms, but missed tokens hurt net served tok/s (JSON schema 88.1 → 74.1, code sampled 58.4 → 55.7) | rejected |
 | E23 | Deterministic split-K reduction in `BrainKernel` and updated `draft_policy.cpp` costs | removes FP32 `atomicAdd` jitter at same draft latency (11.2 ms trace); `draft_policy` updated to E15–E21 timings | retained |
 | E24 | Prompt lookup speculation (`<gufo/ext/prompt_lookup.hpp>`) before DFlash2 | file-edit +8.0% greedy / +12.3% sampled with drafter (+601% / +551% without); C++ refactor +2.8% / +4.8%; all replies identical | retained |
+| E25 | 32 shared rows and drafts of eight sessions in one pass | four requests at once: INT4 code 81.0 → 98.3, prose 53.1 → 67.7 tok/s; `UD-IQ4_XS` 42.8 → 46.7 and 34.3 → 36.8; more than four no longer fail | retained |
+| E26 | Two-tile GGUF kernels within 192 VGPRs and 32 KB of LDS; the GGUF draft head once for all sessions | `UD-IQ4_XS`: 32 rows 115.5 → 95 ms, a draft for four 36.7 → 26 ms; four requests at once +12% on 0.2.0; one row +0.3 ms | retained |
 
 ## E1: INT8 activations in the drafter
 
@@ -590,3 +592,97 @@ across all 4 arms):
 All 13 `muse_glimmer` tests (including packed INT4 KV bit-exactness in
 `attention_test`) and `check_serving.py` `drafting`, `cache`, and `chat` suites
 pass.
+
+## E25: 32 shared rows and drafts of eight sessions in one pass
+
+December 22, 2026. Requests that decode together shared the 16 rows of one
+forward, so four of them verified three drafts each, and drafted at most four at
+a time, with a pass of the drafter's products per session.
+
+**A row has the same bits in the narrow and the wide products.** The comments
+said they add in another order. They do not: `projection_test` and
+`gguf_gpu_test` now compare them, for the packed INT4 format and all eleven GGUF
+formats. So a forward may have 32 rows, at most 16 of one session, whose
+attention stays on the narrow path.
+
+**An almost empty prefill block cost a whole one.** `GemmKernel` multiplied all
+128 rows of its last block. It now leaves out empty tiles of 16 and deals the
+others to both halves of its waves. The GGUF kernels got the same, but still took
+163 ms for 17 rows, so there the narrow kernels take a second tile instead.
+
+Milliseconds, `muse_glimmer_draft_probe ... bench` at depth 2,048; "before" for 17
+and 32 rows is `muse_glimmer_gpu_probe`, without the drafter's context:
+
+| | INT4 before | INT4 | `UD-IQ4_XS` before | `UD-IQ4_XS` |
+| --- | ---: | ---: | ---: | ---: |
+| 16 rows | 70.0 | 70.1 | 81.5 | 81.4 |
+| 17 rows | 158 | 84.3 | 248 | 99.6 |
+| 32 rows | 159 | 86.1 | 250 | 115.5 |
+| Draft, 1 session | 10.9 | 11.1 | 12.3 | 12.3 |
+| Draft, 4 sessions | 44 (computed) | 18.1 | not measured | 36.7 |
+| Draft, 8 sessions | 87 (computed) | 28.5 | not measured | 59.5 |
+
+`tools/bench_batch.py` with DFlash2, greedy, tok/s of all requests together, from
+sending them to the last reply; 128 tokens each (INT4) or 96 (`UD-IQ4_XS`), one
+run per arm, 0.2.0 → E25. Every reply is the same in both builds and at every
+width:
+
+| At once | INT4 code | INT4 prose | `UD-IQ4_XS` code | `UD-IQ4_XS` prose |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 41.2 → 41.8 | 23.3 → 23.5 | 24.8 → 25.1 | 16.3 → 16.5 |
+| 2 | 63.3 → 68.8 | 38.2 → 41.7 | | |
+| 4 | 81.0 → 98.3 | 53.1 → 67.7 | 42.8 → 46.7 | 34.3 → 36.8 |
+| 8 | failed → 122.6 | 78.6 | 57.6 | 51.3 |
+
+For the last three only E25 was run.
+
+**More than four at once failed.** The runner offered batches of eight but
+multi-token steps of four. As requests came and went across four, Gufo's
+scheduler changed between its two decode paths with a token pending, and
+requests ended with HTTP 500 ("cannot decode a step with a pending token"), with
+and without the drafter. Both limits are now eight. The scheduler still does this
+for a runner whose limits differ.
+
+## E26: occupancy of the two-tile GGUF kernels, and one draft head
+
+December 22, 2026, on the pinned Gufo `6162ae2b` (E25 was measured on
+`59699ad02`). After E25, 32 rows of `UD-IQ4_XS` cost 42% more than 16; INT4's
+cost 23%.
+
+**Blocks in flight.** A kernel trace put 24 of the 38 ms on `Q4_K`. Its two-tile
+kernel used 215 VGPRs and 36.9 KB of LDS, and either lets three blocks onto a WGP
+where four would fit; its staged rows were in scratch memory. The scales now
+belong to a wave and one group (28.7 KB), the staged rows are plain variables,
+and `amdgpu_num_vgpr(192)` caps the registers, which `__launch_bounds__` did not.
+The sums are the same, to the bit.
+
+| `UD-IQ4_XS`, ABBA | E25 | Scales and staging | And 192 VGPRs |
+| --- | ---: | ---: | ---: |
+| 1 row | 76.0 ms | 77.0 ms | 76.3 ms |
+| 8 rows | 78.4 ms | 78.7 ms | 78.1 ms |
+| 16 rows | 81.7 ms | 81.6 ms | 81.8 ms |
+| 32 rows | 115.8 ms | 97.2 ms | 94.9 ms |
+
+**Drafting was the larger part.** That alone left four requests at 46.8 tok/s: a
+step spent 37 ms drafting. The GGUF path still ran the target's head once per
+session. It now runs once for all, and 33 to 64 rows take two passes of the
+narrow kernels instead of one of the prefill kernel:
+
+| Draft for | 1 | 2 | 3 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| E25 | 12.3 ms | 18.9 ms | 31.7 ms | 36.7 ms | 59.5 ms |
+| Faster two-tile kernels | 12.3 ms | 17.1 ms | 31.7 ms | 36.6 ms | 59.4 ms |
+| One head | 12.3 ms | 13.8 ms | 30.4 ms | 32.5 ms | 46.7 ms |
+| Two passes to 64 rows | 12.3 ms | 13.8 ms | 24.3 ms | 26.2 ms | 47.7 ms |
+
+`tools/bench_batch.py`, `UD-IQ4_XS` with DFlash2, 96 tokens, two runs per arm on
+the same Gufo, tok/s of all requests, 0.2.0 → E26. Replies are the same:
+
+| At once | Code | Prose |
+| ---: | ---: | ---: |
+| 1 | 24.8, 24.8 → 25.1, 25.2 | 16.3, 16.3 → 16.5, 16.5 |
+| 4 | 44.7, 44.7 → 49.3, 50.7 | 35.1, 34.6 → 38.2, 39.7 |
+| 8 | 62.2, 62.6 | 52.3, 53.3 |
+
+INT4 is as in E25. The four prompts, read one after another, take 2 of the 8
+seconds of such a run.

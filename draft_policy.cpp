@@ -8,18 +8,25 @@
 namespace gufo::models::muse_glimmer {
 namespace {
 
-/// Milliseconds of a forward by rows and of a draft block per session, on a
-/// Radeon 8060S at short depth (draft_probe bench, after E15-E21).
-constexpr std::array<double, 17> kForwardMs{0.0,  67.0, 67.0, 67.1, 67.3, 67.7,
-                                            67.9, 67.9, 68.1, 68.9, 69.0, 68.9,
-                                            69.1, 69.7, 69.9, 69.7, 70.0};
-constexpr double kDraftMs = 10.9;
-
-double ForwardMs(std::size_t rows) {
-  return kForwardMs[std::min(rows, kForwardMs.size() - 1)];
+double At(std::span<const double> times, std::size_t i) {
+  return times[std::min(i, times.size() - 1)];
 }
 
 }  // namespace
+
+// Measured on a Radeon 8060S at short depth (draft_probe bench, E25).
+const DraftCosts kInt4Costs{
+    .forward_ms = {0.0,  67.0, 67.0, 67.2, 67.4, 67.8, 67.9, 68.0, 68.2,
+                   69.0, 69.1, 69.0, 69.2, 69.8, 70.1, 69.9, 70.1, 84.3,
+                   84.3, 84.4, 83.7, 83.9, 84.0, 84.2, 84.4, 85.0, 85.1,
+                   85.2, 85.3, 85.6, 85.9, 85.9, 86.1},
+    .draft_ms = {0.0, 11.1, 13.0, 16.9, 18.1, 21.8, 22.9, 27.4, 28.5}};
+const DraftCosts kGgufCosts{
+    .forward_ms = {0.0,  76.1, 76.2, 76.3, 76.6, 77.1, 77.5, 77.6, 78.0,
+                   79.0, 79.4, 79.8, 79.9, 80.8, 81.0, 81.3, 81.6, 90.5,
+                   90.3, 90.9, 91.1, 91.3, 91.6, 91.8, 92.0, 92.9, 93.1,
+                   93.5, 93.7, 94.3, 94.6, 94.9, 95.3},
+    .draft_ms = {0.0, 12.3, 13.8, 24.3, 26.2, 38.3, 40.5, 46.7, 47.7}};
 
 DraftChain WalkLattice(std::span<const std::int32_t> candidates,
                        std::span<const float> scores, std::size_t drafts,
@@ -107,7 +114,8 @@ void DraftCalibration::Observe(float confidence, bool accepted) {
 
 std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
                                       const DraftCalibration& calibration,
-                                      std::size_t max_rows) {
+                                      std::size_t max_rows,
+                                      const DraftCosts& costs) {
   std::vector<std::size_t> widths(chains.size());
   std::vector<std::size_t> best = widths;
   std::vector<double> reach(chains.size());
@@ -118,10 +126,10 @@ std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
                : -1.0;
   };
   std::ranges::fill(reach, 1.0);
-  const double spent = kDraftMs * static_cast<double>(chains.size());
+  const double spent = At(costs.draft_ms, chains.size());
   std::size_t rows = chains.size();
   auto expected = static_cast<double>(rows);
-  double best_rate = expected / (spent + ForwardMs(rows));
+  double best_rate = expected / (spent + At(costs.forward_ms, rows));
   while (rows < max_rows) {
     std::size_t pick = 0;
     for (std::size_t i = 1; i < chains.size(); ++i) {
@@ -135,7 +143,7 @@ std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
     ++widths[pick];
     ++rows;
     expected += gain;
-    const double rate = expected / (spent + ForwardMs(rows));
+    const double rate = expected / (spent + At(costs.forward_ms, rows));
     if (rate > best_rate) {
       best_rate = rate;
       best = widths;
@@ -152,11 +160,11 @@ bool DraftBackoff::Draft() {
 }
 
 void DraftBackoff::Observe(std::size_t tokens, std::size_t sessions,
-                           std::size_t rows) {
+                           std::size_t rows, const DraftCosts& costs) {
   // The tokens plain steps would have given in the same time.
   tokens_ += static_cast<double>(tokens);
-  plain_ += (kDraftMs * static_cast<double>(sessions) + ForwardMs(rows)) /
-            ForwardMs(sessions);
+  plain_ += (At(costs.draft_ms, sessions) + At(costs.forward_ms, rows)) /
+            At(costs.forward_ms, sessions);
   if (++cycles_ < 8)
     return;
   penalty_ = tokens_ < plain_ ? std::clamp(2 * penalty_, 8, 64) : 0;

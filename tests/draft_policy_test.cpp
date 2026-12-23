@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 #include "check.hpp"
@@ -114,6 +115,14 @@ void TestWidths() {
   CHECK(ChooseWidths(unsure, calibration, 16).front() <= 6);
   const auto widths = ChooseWidths(both, calibration, 16);
   CHECK(widths[0] > widths[1] && widths[0] + widths[1] <= 14);
+  // Four sure chains are worth the step up to a forward of more than 16 rows,
+  // four unsure ones are not.
+  const auto rows = [&](float confidence) {
+    const auto some =
+        ChooseWidths(std::vector(4, chain(confidence)), calibration, 32);
+    return std::accumulate(some.begin(), some.end(), some.size());
+  };
+  CHECK(rows(0.995F) > 28 && rows(0.05F) <= 16);
 }
 
 void TestBackoff() {

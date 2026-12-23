@@ -108,7 +108,7 @@ void Engine::Verify(std::span<const Sequence> sequences) {
   std::vector<rocm::Executor::Run> runs;
   std::vector<std::int32_t> tokens;
   for (const auto& [session, next] : sequences) {
-    if (next.empty() || next.size() > kMaxVerifyRows ||
+    if (next.empty() || next.size() > kMaxSessionRows ||
         next.size() > options_.max_context - session->position)
       throw std::invalid_argument("muse_glimmer: decode out of range");
     tokens.insert(tokens.end(), next.begin(), next.end());

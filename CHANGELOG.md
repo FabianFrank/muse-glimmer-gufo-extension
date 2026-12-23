@@ -5,11 +5,22 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
-### Bug Fixes
+### Bug fixes
 
+* **serving:** more than four requests decoding together no longer fail with
+  "cannot decode a step with a pending token".
 * **tools:** a call the model writes as `bash.bash`, using the tool's name as
   its namespace, reaches the client as `bash`. It was dropped before, which
   ended the turn without a tool call.
+
+### Performance
+
+* **serving:** requests that decode together verify up to 32 tokens in a forward
+  instead of 16 and draft in one pass. Four at once with DFlash2: 21% (code) and
+  23% to 28% (prose) more tokens per second with Meta's INT4, 12% with
+  `UD-IQ4_XS`.
+* **prefill:** a prompt's last rows no longer cost a whole block of 128: 17 rows
+  take 80 ms instead of 158 with Meta's INT4.
 
 ## 0.2.0 (2026-12-21)
 

@@ -6,7 +6,7 @@
 //   Times the target's forwards, with the drafter's context, and the blocks.
 // draft_probe MODEL_DIR DRAFT_DIR trace DEPTH
 //   For a kernel trace: after the context, two prompt passes, then 16 forwards
-//   of one token, of 8 and of 16, and 16 drafts, with pauses between them.
+//   of one token, of 8, 16 and 32, and 16 drafts, with pauses between them.
 // draft_probe MODEL_DIR DRAFT_DIR exact PROMPT...
 //   Whether forwards of several tokens give the bits of one token at a time.
 #include <algorithm>
@@ -108,7 +108,7 @@ using Clock = std::chrono::steady_clock;
 template<class Run>
 double Time(const Run& run) {
   std::vector<double> times;
-  for (int i = 0; i < 15; ++i) {
+  for (int i = 0; i < 9; ++i) {
     const auto start = Clock::now();
     run();
     times.push_back(
@@ -123,12 +123,12 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
   constexpr std::uint32_t kPass = 2048;
   constexpr std::uint32_t kContext = 32768 + 2 * kPass;
   rocm::Executor prefill(model, kPass, 1, kContext, &draft);
-  rocm::Executor decode(model, 16, 16, kContext, &draft);
+  rocm::Executor decode(model, 32, 32, kContext, &draft);
   rocm::Executor plain(model, 16, 16, kContext);
   rocm::Drafter drafter(model, draft, 8);
   std::string error;
   std::vector<std::unique_ptr<rocm::KvCache>> caches;
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 8; ++i) {
     caches.push_back(prefill.CreateCache(kContext, &error));
     if (!caches.back())
       throw std::runtime_error(error);
@@ -136,26 +136,32 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
   std::vector<std::int32_t> tokens(kPass);
   for (std::size_t i = 0; i < tokens.size(); ++i)
     tokens[i] = static_cast<std::int32_t>(1000 + i * 7919 % 100000);
-  for (std::uint32_t at = 0; at <= 32768; at += kPass) {
-    double ms = 0.0;
-    for (const auto& cache : caches) {
-      const auto start = Clock::now();
-      prefill.Forward(*cache, tokens, at, 1);
-      prefill.Synchronize();
-      ms = std::chrono::duration<double, std::milli>(Clock::now() - start)
-               .count();
-    }
-    if (at != 0 && at != 32768)
-      continue;
+  // The times do not depend on what the caches hold, so nothing fills them up
+  // to the depth.
+  for (const std::uint32_t at : {0U, 32768U}) {
+    const auto start = Clock::now();
+    prefill.Forward(*caches[0], tokens, at, 1);
+    prefill.Synchronize();
+    const double ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     const std::uint32_t end = at + kPass;
     std::printf("depth %u: prefill %.0f tok/s\n", end, kPass / ms * 1e3);
     std::printf("  forward ms by rows:");
-    for (std::uint32_t rows = 1; rows <= 16; ++rows)
+    for (std::uint32_t rows = 1; rows <= 32; ++rows) {
+      // A session has at most 16 of them.
+      const std::uint32_t first = std::min(rows, 16U);
+      std::vector<rocm::Executor::Run> runs{
+          {.cache = caches[0].get(), .rows = first, .first_position = end}};
+      if (rows > first)
+        runs.push_back({.cache = caches[1].get(),
+                        .rows = rows - first,
+                        .first_position = end});
       std::printf(" %.1f", Time([&] {
-                    decode.Forward(*caches[0], std::span(tokens).first(rows),
-                                   end, rows);
+                    (void)decode.Forward(runs, std::span(tokens).first(rows),
+                                         rows);
                     (void)decode.ReadArgmax();
                   }));
+    }
     std::printf("\n  without the drafter's context, 1 and 16 rows: %.1f %.1f\n",
                 Time([&] {
                   plain.Forward(*caches[0], std::span(tokens).first(1), end, 1);
@@ -166,11 +172,13 @@ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
                                 16);
                   (void)plain.ReadArgmax();
                 }));
-    const rocm::Drafter::Request requests[] = {{caches[0].get(), end, 1000},
-                                               {caches[1].get(), end, 1000}};
-    std::printf("  draft ms, 1 and 2 blocks: %.1f %.1f\n",
-                Time([&] { drafter.Draft(std::span(requests).first(1)); }),
-                Time([&] { drafter.Draft(requests); }));
+    std::vector<rocm::Drafter::Request> requests;
+    std::printf("  draft ms by blocks:");
+    for (const auto& cache : caches) {
+      requests.push_back({cache.get(), end, 1000});
+      std::printf(" %.1f", Time([&] { drafter.Draft(requests); }));
+    }
+    std::printf("\n");
   }
 }
 
@@ -179,11 +187,12 @@ void Trace(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
   constexpr std::uint32_t kPass = 2048;
   const std::uint32_t context = depth + 2 * kPass;
   rocm::Executor prefill(model, kPass, 1, context, &draft);
-  rocm::Executor decode(model, 16, 16, context, &draft);
+  rocm::Executor decode(model, 32, 32, context, &draft);
   rocm::Drafter drafter(model, draft, 1);
   std::string error;
   const auto cache = prefill.CreateCache(context, &error);
-  if (!cache)
+  const auto other = cache ? prefill.CreateCache(context, &error) : nullptr;
+  if (!other)
     throw std::runtime_error(error);
   std::vector<std::int32_t> tokens(kPass);
   for (std::size_t i = 0; i < tokens.size(); ++i)
@@ -212,6 +221,14 @@ void Trace(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
       (void)decode.ReadArgmax();
     });
   }
+  // Two sessions, since one has at most 16 rows.
+  const rocm::Executor::Run runs[] = {
+      {.cache = cache.get(), .rows = 16, .first_position = end},
+      {.cache = other.get(), .rows = 16, .first_position = end}};
+  phase("rows 32", 16, [&] {
+    (void)decode.Forward(runs, std::span(tokens).first(32), 32);
+    (void)decode.ReadArgmax();
+  });
   const rocm::Drafter::Request request{cache.get(), end, 1000};
   phase("draft", 16, [&] { drafter.Draft(std::span(&request, 1)); });
 }
