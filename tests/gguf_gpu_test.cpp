@@ -106,7 +106,7 @@ std::vector<std::uint8_t> RandomMatrix(GgmlType type, std::uint32_t rows,
 void TestProjections() {
   constexpr std::uint32_t kRows = 19;
   constexpr std::uint32_t kCols = 512;
-  constexpr std::uint32_t kPrefill = 37;
+  constexpr std::uint32_t kPrefill = 150;
   std::mt19937 random(42);
   std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
   std::vector<float> x_host(std::size_t{kPrefill} * kCols);
@@ -229,6 +229,21 @@ void TestProjections() {
     HipCheck(hipMemcpy(full.data(), y_dev, full.size() * sizeof(float),
                        hipMemcpyDeviceToHost));
 
+    // Its rows have the bits of the narrow kernels'.
+    CHECK(std::memcmp(full.data(), batch16.data(),
+                      batch16.size() * sizeof(float)) == 0);
+    // As do those of two narrow tiles and of two such passes, the last tile
+    // partly filled.
+    for (const std::uint32_t count : {27U, 61U}) {
+      CHECK(count <= kPrefill);
+      std::vector<float> some(std::size_t{count} * kRows);
+      rocm::ProjectGgml(w, x_dev, y_dev, count, stream);
+      HipCheck(hipStreamSynchronize(stream));
+      HipCheck(hipMemcpy(some.data(), y_dev, some.size() * sizeof(float),
+                         hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(some.data(), full.data(),
+                        some.size() * sizeof(float)) == 0);
+    }
     for (std::size_t i = 0; i < full.size(); ++i) {
       const float diff = std::fabs(full[i] - ref[i]);
       const float tol = abs_tol + rel_tol * std::fabs(ref[i]);

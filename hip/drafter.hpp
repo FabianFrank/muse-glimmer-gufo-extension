@@ -43,9 +43,6 @@ public:
   [[nodiscard]] DraftLattice Lattice(std::size_t request) const;
 
 private:
-  void ProjectBlocks(std::initializer_list<Projection> projections,
-                     std::uint32_t rows);
-
   const DeviceModel& target_;
   const DraftModel& draft_;
   std::uint32_t max_blocks_;

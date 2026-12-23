@@ -42,6 +42,14 @@ private:
   std::array<double, kBins> seen_{}, accepted_{};
 };
 
+/// Milliseconds of a forward by its rows and of a draft by its sessions.
+struct DraftCosts {
+  std::array<double, 33> forward_ms;
+  std::array<double, 9> draft_ms;
+};
+extern const DraftCosts kInt4Costs;  ///< Meta's INT4 safetensors
+extern const DraftCosts kGgufCosts;  ///< Unsloth's UD-IQ4_XS
+
 /// How many drafts of each session to verify in one forward of at most
 /// `max_rows` rows, the sessions' own tokens included: rows go to the drafts
 /// most likely to be reached and accepted while those add more tokens per
@@ -50,7 +58,7 @@ private:
 /// time is spent already.
 [[nodiscard]] std::vector<std::size_t> ChooseWidths(
     std::span<const DraftChain> chains, const DraftCalibration& calibration,
-    std::size_t max_rows);
+    std::size_t max_rows, const DraftCosts& costs = kInt4Costs);
 
 /// Stops drafting for a request whose drafts do not pay for themselves, and
 /// tries again later.
@@ -60,7 +68,8 @@ public:
   [[nodiscard]] bool Draft();
   /// A step that drafted for `sessions` sessions and verified `rows` rows in
   /// all emitted `tokens` for this one.
-  void Observe(std::size_t tokens, std::size_t sessions, std::size_t rows);
+  void Observe(std::size_t tokens, std::size_t sessions, std::size_t rows,
+               const DraftCosts& costs = kInt4Costs);
 
 private:
   double tokens_{0.0}, plain_{0.0};

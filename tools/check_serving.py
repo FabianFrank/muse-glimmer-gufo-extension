@@ -277,6 +277,14 @@ def chat(args):
         check("reasoning budget", used <= 20 and r["text"], r)
         a, b = server.together((capital, low), ("List three fruits.", low))
         check("two at once", "Rome" in a["text"] and b["text"], (a, b))
+    # More than four at once once failed in Gufo's scheduler (E25).
+    with Server(args, *drafter(args), "--sessions", "8",
+                "--max-pending-per-client", "16", context=8192) as server:
+        replies = server.together(*(
+            (f"Name {n} fruits, one per line.", {"max_tokens": 48, **DIRECT})
+            for n in range(3, 11)))
+        check("eight at once", all(r and r["text"] for r in replies),
+              [r and r["text"] for r in replies])
 
 
 def picture(left, right, width=640, height=360):

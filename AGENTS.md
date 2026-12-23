@@ -50,7 +50,7 @@ reply. These need the released weights:
 | Change | Run |
 | --- | --- |
 | Kernels, executor, attention | `muse_glimmer_draft_probe MODEL DRAFT exact PROMPT...` |
-| Text kernels, accuracy | `tools/compare_text.py --probe PROBE --model MODEL --out DIR TEXT...` |
+| Text kernels, only if their results change | `tools/compare_text.py --probe PROBE --model MODEL --out DIR TEXT...` |
 | Drafter | `muse_glimmer_draft_probe MODEL DRAFT reference 40 PROMPT...` |
 | Vision encoder | `tools/compare_vision.py --probe PROBE --model MODEL IMAGE` |
 | Sampling, drafting | `tools/check_serving.py ... drafting` |
