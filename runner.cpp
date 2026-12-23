@@ -132,7 +132,11 @@ std::vector<std::int32_t> EngineTokens(std::span<const Token> tokens) {
 std::string Today() {
   const std::time_t now = std::time(nullptr);
   std::tm local{};
+#if defined(_WIN32)
+  (void)localtime_s(&local, &now);
+#else
   (void)localtime_r(&now, &local);
+#endif
   char text[16];
   return {text, std::strftime(text, sizeof(text), "%Y-%m-%d", &local)};
 }

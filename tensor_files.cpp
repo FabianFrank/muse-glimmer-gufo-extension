@@ -5,6 +5,7 @@
 #include <exception>
 #include <fstream>
 #include <gufo/ext/json.hpp>
+#include <gufo/ext/platform/prefault.hpp>
 #include <gufo/ext/safetensors.hpp>
 #include <initializer_list>
 #include <iterator>
@@ -117,6 +118,13 @@ std::vector<float> TensorFiles::Norm(const std::string& name,
     out[i] = std::bit_cast<float>(std::uint32_t{bits} << 16U) + shift;
   }
   return out;
+}
+
+void ReleaseCopied([[maybe_unused]] const void* data,
+                   [[maybe_unused]] std::size_t bytes) noexcept {
+#if defined(_WIN32)
+  platform::ReleaseMappedPages(data, bytes);
+#endif
 }
 
 }  // namespace gufo::models::muse_glimmer
